@@ -1,0 +1,1965 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>The Falling of Babel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23121016'/%3E%3Cpath d='M32 6 L40 56 H24 Z' fill='%23d89c4a'/%3E%3C/svg%3E">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0d0c12;
+    user-select: none; -webkit-user-select: none;
+  }
+  #c {
+    display: block; width: 100vw; height: 100vh;
+    touch-action: none; cursor: grab;
+  }
+  #c:active { cursor: grabbing; }
+  #hint {
+    position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+    font: italic 400 clamp(13px, 1.5vw, 16px)/1.4 Georgia, 'Times New Roman', serif;
+    letter-spacing: 0.04em;
+    color: rgba(255, 240, 214, 0.82);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.72);
+    pointer-events: none; max-width: calc(100vw - 96px); text-align: center; white-space: normal;
+    transition: opacity 1.8s ease;
+    opacity: 1;
+  }
+  #hint.fade { opacity: 0; }
+  #fs {
+    position: fixed; right: 16px; bottom: 16px;
+    width: 34px; height: 34px;
+    background: none; border: none; padding: 6px;
+    color: rgba(255, 240, 214, 0.42);
+    cursor: pointer; transition: color 0.25s ease, opacity 0.25s ease;
+    z-index: 2;
+  }
+  #fs:hover { color: rgba(255, 240, 214, 0.9); }
+  #fs svg { width: 100%; height: 100%; display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">Drag to swoop · Hold tower to shear · Hold mid-fall for bullet-time</div>
+<button id="fs" aria-label="Toggle fullscreen">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+  </svg>
+</button>
+<script>
+'use strict';
+const SHADERS = {"tfVert":"#version 300 es\nprecision highp float;\n\nlayout(location = 0) in vec4 aPosState;   // xyz = pos, w = state (0 intact, 1 falling, 2 sunk)\nlayout(location = 1) in vec4 aVelTime;    // xyz = vel, w = stress(intact) or detachAge(falling)\nlayout(location = 2) in vec4 aRot;        // quaternion xyzw\nlayout(location = 3) in vec4 aAngSeed;    // xyz = angVel, w = seed 0..1\nlayout(location = 4) in vec4 aHomePos;    // xyz = rest pos, w = tier*8 + sector\nlayout(location = 5) in vec4 aScaleType;  // xyz = size, w = matType\nlayout(location = 6) in vec4 aHomeRot;    // rest quaternion xyzw\n\nuniform sampler2D uNodeTex; // 24 x 16 RGBA32F\nuniform float uDt;\nuniform float uTime;\nuniform float uReset;\nuniform float uReconstruct; // 0..1 smooth rebuild progress\nuniform vec3 uShearPos;     // world pos of active shear focus\n\nout vec4 vPosState;\nout vec4 vVelTime;\nout vec4 vRot;\nout vec4 vAngSeed;\n\nvec4 quatMul(vec4 q1, vec4 q2) {\n  return vec4(\n    q1.w * q2.xyz + q2.w * q1.xyz + cross(q1.xyz, q2.xyz),\n    q1.w * q2.w - dot(q1.xyz, q2.xyz)\n  );\n}\n\nvec3 quatRotate(vec4 q, vec3 v) {\n  vec3 t = 2.0 * cross(q.xyz, v);\n  return v + q.w * t + cross(q.xyz, t);\n}\n\nvec4 quatFromAxisAngle(vec3 axis, float angle) {\n  float ha = angle * 0.5;\n  return vec4(axis * sin(ha), cos(ha));\n}\n\nfloat hash11(float p) {\n  p = fract(p * 0.1031);\n  p *= p + 33.33;\n  p *= p + p;\n  return fract(p);\n}\n\nvec3 hash31(float p) {\n  vec3 p3 = fract(vec3(p) * vec3(0.1031, 0.1030, 0.0973));\n  p3 += dot(p3, p3.yzx + 33.33);\n  return fract((p3.xxy + p3.yzz) * p3.zyx);\n}\n\nvoid main() {\n  float seed = aAngSeed.w;\n  if (uReset > 0.5) {\n    vPosState = vec4(aHomePos.xyz, 0.0);\n    vVelTime = vec4(0.0);\n    vRot = aHomeRot;\n    vAngSeed = vec4(0.0, 0.0, 0.0, seed);\n    return;\n  }\n\n  // Smooth architectural reconstruction wave from bottom to top\n  if (uReconstruct > 0.001) {\n    float hNorm = clamp(aHomePos.y / 260.0, 0.0, 1.0);\n    float localT = clamp((uReconstruct * 1.45 - hNorm * 0.45), 0.0, 1.0);\n    float ease = localT * localT * (3.0 - 2.0 * localT);\n    vec3 pos = mix(aPosState.xyz, aHomePos.xyz, clamp(ease * 0.18 + localT * 0.12, 0.0, 1.0));\n    if (localT > 0.96) pos = aHomePos.xyz;\n    vec4 q = normalize(mix(aRot, aHomeRot, clamp(ease * 0.22 + localT * 0.15, 0.0, 1.0)));\n    if (localT > 0.96) q = aHomeRot;\n    vPosState = vec4(pos, localT > 0.98 ? 0.0 : aPosState.w);\n    vVelTime = vec4(aVelTime.xyz * (1.0 - ease * 0.25), 0.0);\n    vRot = q;\n    vAngSeed = vec4(aAngSeed.xyz * (1.0 - ease * 0.3), seed);\n    return;\n  }\n\n  int packed = int(aHomePos.w + 0.5);\n  int tier = clamp(packed / 8, 0, 23);\n  int sector = clamp(packed - tier * 8, 0, 7);\n\n  vec4 nodeA = texelFetch(uNodeTex, ivec2(tier, sector), 0);     // leanAngle, axisX, axisZ, status\n  vec4 nodeB = texelFetch(uNodeTex, ivec2(tier, sector + 8), 0); // pivotY, dropY, blastMag, leanVel\n\n  float state = aPosState.w;\n  vec3 pos = aPosState.xyz;\n  vec3 vel = aVelTime.xyz;\n  float aux = aVelTime.w;\n  vec4 rot = aRot;\n  vec3 angVel = aAngSeed.xyz;\n\n  if (state < 0.5) {\n    // Attached to structural tier-sector; apply coherent lean/tilt\n    float leanAngle = nodeA.x;\n    vec3 axis = vec3(nodeA.y, 0.0, nodeA.z);\n    float axisLen = length(axis);\n    axis = axisLen > 0.001 ? axis / axisLen : vec3(1.0, 0.0, 0.0);\n    float pivotY = nodeB.x;\n    float dropY = nodeB.y;\n    float status = nodeA.w;\n\n    vec4 qLean = quatFromAxisAngle(axis, leanAngle);\n    vec3 rel = aHomePos.xyz - vec3(0.0, pivotY, 0.0);\n    vec3 newPos = quatRotate(qLean, rel) + vec3(0.0, pivotY - dropY, 0.0);\n    vec4 newRot = normalize(quatMul(qLean, aHomeRot));\n\n    // Slight seismic shudder when stressed\n    if (status > 0.05 && status < 1.0) {\n      float shake = status * status * 0.28;\n      vec3 jit = (hash31(seed * 73.1 + floor(uTime * 30.0) * 0.13) - 0.5) * shake;\n      newPos += jit;\n    }\n\n    // Check if sheared / shattered!\n    if (status >= 1.0) {\n      state = 1.0;\n      vec3 rnd = hash31(seed * 197.3 + float(tier) * 11.7) - 0.5;\n      vec3 radial = vec3(newPos.x, 0.0, newPos.z);\n      float rLen = length(radial);\n      vec3 rDir = rLen > 0.1 ? radial / rLen : normalize(vec3(rnd.x, 0.0, rnd.z) + 0.001);\n\n      // Tangential velocity from leaning slab + outward blast + random fragmentation\n      vec3 leanVel = cross(axis * nodeB.w, rel);\n      float blast = nodeB.z * (0.55 + hash11(seed * 41.9) * 0.95);\n      // Extra kick near shear focus\n      float distShear = length(newPos - uShearPos);\n      float shearBoost = exp(-distShear * 0.045) * 18.0;\n\n      vel = leanVel + rDir * (blast + shearBoost) + vec3(rnd.x * 9.0, rnd.y * 6.0 - 2.5 - nodeB.w * 4.0, rnd.z * 9.0);\n      angVel = (hash31(seed * 311.7 + 3.1) - 0.5) * (3.2 + blast * 0.14);\n      aux = 0.0;\n    } else {\n      aux = status; // stress 0..1 for glowing seismic cracks\n    }\n    pos = newPos;\n    rot = newRot;\n  } else if (state < 1.5) {\n    // Free-falling rigid-body masonry block\n    float dt = uDt;\n    if (pos.y > 0.0) {\n      vel.y -= 18.5 * dt;\n      vel *= exp(-0.06 * dt);\n      pos += vel * dt;\n      // Air-tumble quaternion integration\n      vec4 dq = 0.5 * quatMul(vec4(angVel, 0.0), rot);\n      rot = normalize(rot + dq * dt);\n    } else {\n      // Submerged in ocean: heavy fluid drag & slow sink\n      vel.y = mix(vel.y, -4.5, clamp(dt * 4.5, 0.0, 1.0));\n      vel.xz *= exp(-3.5 * dt);\n      angVel *= exp(-3.0 * dt);\n      pos += vel * dt;\n      vec4 dq = 0.5 * quatMul(vec4(angVel, 0.0), rot);\n      rot = normalize(rot + dq * dt);\n      if (pos.y < -18.0) {\n        state = 2.0;\n      }\n    }\n    aux += dt;\n  }\n\n  vPosState = vec4(pos, state);\n  vVelTime = vec4(vel, aux);\n  vRot = rot;\n  vAngSeed = vec4(angVel, seed);\n}\n","tfFrag":"#version 300 es\nprecision mediump float;\nvoid main() { discard; }\n","blockVert":"#version 300 es\nprecision highp float;\n\nlayout(location = 0) in vec3 aVertPos;    // unit cube -0.5..0.5\nlayout(location = 1) in vec3 aVertNorm;\nlayout(location = 2) in vec4 aPosState;   // instance\nlayout(location = 3) in vec4 aVelTime;    // instance\nlayout(location = 4) in vec4 aRot;        // instance\nlayout(location = 5) in vec4 aAngSeed;    // instance\nlayout(location = 6) in vec4 aScaleType;  // instance\n\nuniform mat4 uViewProj;\nuniform vec3 uCamPos;\nuniform vec3 uShearPos;\nuniform float uShearGlow;\n\nout vec3 vWorldPos;\nout vec3 vNormal;\nout vec3 vLocalPos;\nout float vMatType;\nout float vSeed;\nout float vStress;\nout float vState;\nout float vShearProx;\n\nvec3 quatRotate(vec4 q, vec3 v) {\n  vec3 t = 2.0 * cross(q.xyz, v);\n  return v + q.w * t + cross(q.xyz, t);\n}\n\nvoid main() {\n  if (aPosState.w > 1.8) {\n    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n    return;\n  }\n  vec3 scaled = aVertPos * aScaleType.xyz;\n  vec3 wPos = aPosState.xyz + quatRotate(aRot, scaled);\n  vec3 wNorm = normalize(quatRotate(aRot, aVertNorm));\n\n  vWorldPos = wPos;\n  vNormal = wNorm;\n  vLocalPos = aVertPos;\n  vMatType = aScaleType.w;\n  vSeed = aAngSeed.w;\n  vState = aPosState.w;\n  vStress = aPosState.w < 0.5 ? aVelTime.w : max(0.0, 1.0 - aVelTime.w * 0.45) * 0.45;\n  float dShear = length(wPos - uShearPos);\n  vShearProx = exp(-dShear * dShear / 320.0) * uShearGlow;\n\n  gl_Position = uViewProj * vec4(wPos, 1.0);\n}\n","blockFrag":"#version 300 es\nprecision highp float;\n\nin vec3 vWorldPos;\nin vec3 vNormal;\nin vec3 vLocalPos;\nin float vMatType;\nin float vSeed;\nin float vStress;\nin float vState;\nin float vShearProx;\n\nuniform vec3 uCamPos;\nuniform vec3 uSunDir;\nuniform float uTime;\n\nout vec4 fragColor;\n\nfloat hash31(vec3 p) {\n  p = fract(p * 0.1031);\n  p += dot(p, p.yzx + 33.33);\n  return fract((p.x + p.y) * p.z);\n}\n\nfloat noise3(vec3 p) {\n  vec3 i = floor(p);\n  vec3 f = fract(p);\n  f = f * f * (3.0 - 2.0 * f);\n  return mix(\n    mix(mix(hash31(i), hash31(i + vec3(1,0,0)), f.x),\n        mix(hash31(i + vec3(0,1,0)), hash31(i + vec3(1,1,0)), f.x), f.y),\n    mix(mix(hash31(i + vec3(0,0,1)), hash31(i + vec3(1,0,1)), f.x),\n        mix(hash31(i + vec3(0,1,1)), hash31(i + vec3(1,1,1)), f.x), f.y),\n    f.z\n  );\n}\n\nvoid main() {\n  if (vWorldPos.y < -2.0) discard;\n\n  vec3 N = normalize(vNormal);\n  vec3 V = normalize(uCamPos - vWorldPos);\n  vec3 L = normalize(uSunDir);\n\n  // Procedural stone/bronze material palette\n  float grain = noise3(vWorldPos * 0.35 + vSeed * 19.0);\n  float strata = sin(vWorldPos.y * 0.45 + grain * 2.2) * 0.5 + 0.5;\n\n  // Bevel edge darkening on each stone block\n  vec3 edge = abs(vLocalPos) * 2.0;\n  float bevel = smoothstep(0.84, 1.0, max(max(edge.x, edge.y), edge.z));\n  float mortar = 1.0 - bevel * 0.28;\n\n  vec3 baseCol;\n  float rough = 0.85;\n  float metal = 0.0;\n\n  if (vMatType < 0.5) {\n    // Dark basalt brutalist core stone\n    baseCol = mix(vec3(0.16, 0.15, 0.17), vec3(0.29, 0.26, 0.25), grain * 0.65 + strata * 0.35);\n  } else if (vMatType < 1.5) {\n    // Warm sunlit travertine / sandstone ramparts\n    baseCol = mix(vec3(0.42, 0.35, 0.28), vec3(0.62, 0.52, 0.40), grain * 0.5 + vSeed * 0.5);\n  } else if (vMatType < 2.5) {\n    // Gothic buttress & arch rib limestone\n    baseCol = mix(vec3(0.32, 0.29, 0.28), vec3(0.50, 0.44, 0.38), strata * 0.6 + grain * 0.4);\n  } else if (vMatType < 3.5) {\n    // Hanging bridge span weathered slate\n    baseCol = mix(vec3(0.21, 0.20, 0.22), vec3(0.36, 0.33, 0.30), grain);\n  } else {\n    // Gilded cathedral bronze trim & spire crowns\n    baseCol = mix(vec3(0.76, 0.56, 0.24), vec3(0.95, 0.78, 0.42), grain);\n    rough = 0.32;\n    metal = 0.85;\n  }\n\n  baseCol *= mortar * (0.86 + 0.26 * vSeed);\n\n  // Height-based ambient occlusion & wet dark sea-base\n  float wet = 1.0 - smoothstep(0.0, 14.0, vWorldPos.y);\n  baseCol *= mix(1.0, 0.48, wet);\n  rough = mix(rough, 0.25, wet);\n\n  // Radial self-shadowing approximation inside core arches\n  float rDist = length(vWorldPos.xz);\n  float radialAO = smoothstep(4.0, 32.0, rDist) * 0.55 + 0.45;\n  float heightAO = smoothstep(0.0, 50.0, vWorldPos.y) * 0.35 + 0.65;\n  float ao = mix(radialAO * heightAO, 1.0, step(0.5, vState) * 0.5);\n\n  // Golden-hour direct sunlight + warm bounce + cool zenith fill\n  float NdotL = max(dot(N, L), 0.0);\n  vec3 sunCol = vec3(3.1, 1.72, 0.82);\n  vec3 skyCol = vec3(0.14, 0.20, 0.34) * (0.45 + 0.55 * N.y);\n  vec3 seaBounce = vec3(0.55, 0.36, 0.22) * max(-N.y, 0.0) * 0.45;\n\n  // Specular highlight (Blinn-Phong / GGX-like)\n  vec3 H = normalize(L + V);\n  float NdotH = max(dot(N, H), 0.0);\n  float specPow = mix(96.0, 10.0, rough);\n  float spec = pow(NdotH, specPow) * mix(0.25, 1.6, metal) * NdotL;\n  vec3 specCol = mix(vec3(1.0, 0.88, 0.72), baseCol * 1.4, metal);\n\n  // Rim / golden back-scatter\n  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.5) * max(dot(V, -L) * 0.5 + 0.5, 0.0);\n\n  vec3 col = baseCol * (sunCol * NdotL * (0.35 + 0.65 * ao) + (skyCol + seaBounce) * ao)\n           + specCol * spec * sunCol * 0.55\n           + vec3(1.1, 0.65, 0.32) * rim * 0.22 * ao;\n\n  // Glowing seismic tension cracks on stressed / shearing tiers\n  float crackSignal = max(vStress, vShearProx);\n  if (crackSignal > 0.04) {\n    float cNoise = noise3(vWorldPos * 0.55 + vec3(0.0, uTime * 0.15, 0.0));\n    float crackLine = smoothstep(0.46, 0.52, abs(cNoise - 0.5) * 2.0);\n    float fissure = (1.0 - crackLine) + bevel * 0.75;\n    float pulse = 0.82 + 0.18 * sin(uTime * 14.0 + vSeed * 12.0);\n    vec3 glow = mix(vec3(2.8, 0.85, 0.18), vec3(4.5, 2.9, 1.3), crackSignal) * crackSignal * crackSignal * fissure * pulse;\n    col += glow * 1.85;\n  }\n\n  // Golden-hour aerial perspective & sea-level mist\n  float dist = length(uCamPos - vWorldPos);\n  float fogAmt = 1.0 - exp(-dist * 0.00085);\n  float mistLayer = exp(-max(vWorldPos.y, 0.0) * 0.032) * (1.0 - exp(-dist * 0.0028));\n  float sunAlign = pow(max(dot(-V, L), 0.0), 5.0);\n  vec3 fogCol = mix(vec3(0.38, 0.36, 0.44), vec3(1.05, 0.68, 0.38), sunAlign * 0.75 + 0.25);\n  col = mix(col, fogCol, clamp(fogAmt + mistLayer * 0.65, 0.0, 0.92));\n\n  fragColor = vec4(col, 1.0);\n}\n","bellVert":"#version 300 es\nprecision highp float;\n\nlayout(location = 0) in vec3 aPos;\nlayout(location = 1) in vec3 aNorm;\n\nuniform mat4 uViewProj;\nuniform mat4 uModel;\n\nout vec3 vWorldPos;\nout vec3 vNormal;\n\nvoid main() {\n  vec4 wp = uModel * vec4(aPos, 1.0);\n  vWorldPos = wp.xyz;\n  vNormal = normalize(mat3(uModel) * aNorm);\n  gl_Position = uViewProj * wp;\n}\n","bellFrag":"#version 300 es\nprecision highp float;\n\nin vec3 vWorldPos;\nin vec3 vNormal;\n\nuniform vec3 uCamPos;\nuniform vec3 uSunDir;\nuniform float uTollGlow;\n\nout vec4 fragColor;\n\nvoid main() {\n  if (vWorldPos.y < -3.0) discard;\n  vec3 N = normalize(vNormal);\n  vec3 V = normalize(uCamPos - vWorldPos);\n  vec3 L = normalize(uSunDir);\n  vec3 H = normalize(L + V);\n\n  // Polished hammered cathedral gold-bronze\n  float band = sin(vWorldPos.y * 2.2) * 0.5 + 0.5;\n  vec3 gold = mix(vec3(0.48, 0.30, 0.08), vec3(0.95, 0.68, 0.22), band * 0.45 + 0.25);\n\n  float NdotL = max(dot(N, L), 0.0);\n  float NdotH = max(dot(N, H), 0.0);\n  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0);\n\n  vec3 envRefl = mix(vec3(0.24, 0.28, 0.42), vec3(1.5, 0.92, 0.46), smoothstep(-0.2, 0.6, reflect(-V, N).y));\n  vec3 sunCol = vec3(2.8, 1.85, 1.0);\n\n  vec3 col = gold * (0.12 + NdotL * 1.15) * sunCol * 0.48\n           + gold * envRefl * (0.22 + fresnel * 0.72)\n           + vec3(1.4, 1.1, 0.65) * pow(NdotH, 64.0) * sunCol * 1.1\n           + vec3(1.8, 1.2, 0.45) * uTollGlow * fresnel;\n\n  float dist = length(uCamPos - vWorldPos);\n  float fogAmt = 1.0 - exp(-dist * 0.00145);\n  float sunAlign = pow(max(dot(-V, L), 0.0), 5.0);\n  vec3 fogCol = mix(vec3(0.38, 0.36, 0.44), vec3(1.05, 0.68, 0.38), sunAlign * 0.75 + 0.25);\n  col = mix(col, fogCol, clamp(fogAmt, 0.0, 0.88));\n\n  fragColor = vec4(col, 1.0);\n}\n","birdVert":"#version 300 es\nprecision highp float;\n\nlayout(location = 0) in vec3 aWingPos; // small V-wing mesh\nlayout(location = 1) in vec4 aBirdA;   // orbitRadius, orbitHeight, phase, speed\nlayout(location = 2) in vec4 aBirdB;   // seed, scale, radialScatter, altOffset\n\nuniform mat4 uViewProj;\nuniform float uTime;\nuniform float uStartle; // 0..1+ scatter amount when tower shears\n\nout float vRim;\nout vec3 vWorldPos;\n\nvoid main() {\n  float rad = aBirdA.x + uStartle * (45.0 + aBirdB.z * 95.0);\n  float angle = aBirdA.z + uTime * aBirdA.w * (1.0 + uStartle * 1.15);\n  float h = aBirdA.y + sin(uTime * 0.7 + aBirdB.x * 12.0) * 6.0 + uStartle * aBirdB.w * 28.0;\n\n  vec3 center = vec3(cos(angle) * rad, h, sin(angle) * rad);\n  vec3 fwd = normalize(vec3(-sin(angle), 0.08 * cos(uTime + aBirdB.x * 8.0), cos(angle)));\n  vec3 right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));\n  vec3 up = cross(right, fwd);\n\n  float flap = sin(uTime * (8.5 + aBirdB.x * 4.5) + aBirdB.x * 31.0);\n  vec3 local = aWingPos * aBirdB.y;\n  local.y += abs(aWingPos.x) * flap * 0.65 * aBirdB.y;\n\n  vec3 wPos = center + right * local.x + up * local.y + fwd * local.z;\n  vWorldPos = wPos;\n  vRim = 0.5 + 0.5 * flap;\n  gl_Position = uViewProj * vec4(wPos, 1.0);\n}\n","birdFrag":"#version 300 es\nprecision highp float;\n\nin float vRim;\nin vec3 vWorldPos;\n\nuniform vec3 uCamPos;\nuniform vec3 uSunDir;\n\nout vec4 fragColor;\n\nvoid main() {\n  vec3 V = normalize(vWorldPos - uCamPos);\n  float sunGlint = pow(max(dot(V, normalize(uSunDir)), 0.0), 4.0);\n  vec3 col = mix(vec3(0.08, 0.07, 0.09), vec3(1.15, 0.72, 0.36), sunGlint * 0.75 + vRim * 0.25);\n  float dist = length(uCamPos - vWorldPos);\n  float fog = 1.0 - exp(-dist * 0.0014);\n  col = mix(col, vec3(0.65, 0.48, 0.36), fog * 0.75);\n  fragColor = vec4(col, 1.0);\n}\n","skyVert":"#version 300 es\nprecision highp float;\nout vec2 vUv;\nvoid main() {\n  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n  vUv = p;\n  gl_Position = vec4(p * 2.0 - 1.0, 0.9999, 1.0);\n}\n","skyFrag":"#version 300 es\nprecision highp float;\n\nin vec2 vUv;\nuniform mat4 uInvViewProj;\nuniform vec3 uCamPos;\nuniform vec3 uSunDir;\nuniform float uTime;\nuniform float uCollapseDust;\n\nout vec4 fragColor;\n\nfloat hash21(vec2 p) {\n  p = fract(p * vec2(123.34, 456.21));\n  p += dot(p, p + 45.32);\n  return fract(p.x * p.y);\n}\n\nfloat vnoise(vec2 p) {\n  vec2 i = floor(p);\n  vec2 f = fract(p);\n  f = f * f * (3.0 - 2.0 * f);\n  return mix(\n    mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),\n    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),\n    f.y\n  );\n}\n\nfloat fbm(vec2 p) {\n  float s = 0.0;\n  float a = 0.5;\n  for (int i = 0; i < 4; i++) {\n    s += a * vnoise(p);\n    p = p * 2.03 + vec2(13.7, 7.1);\n    a *= 0.5;\n  }\n  return s;\n}\n\nvoid main() {\n  vec4 ndc = vec4(vUv * 2.0 - 1.0, 1.0, 1.0);\n  vec4 wp = uInvViewProj * ndc;\n  vec3 dir = normalize(wp.xyz / wp.w - uCamPos);\n  vec3 sunD = normalize(uSunDir);\n\n  float y = clamp(dir.y, -0.1, 1.0);\n  float sunCos = max(dot(dir, sunD), 0.0);\n\n  // Golden-hour Rayleigh/Mie sky gradient\n  vec3 zenith = vec3(0.06, 0.10, 0.24);\n  vec3 midSky = vec3(0.26, 0.24, 0.36);\n  vec3 horizon = vec3(1.32, 0.62, 0.24);\n\n  vec3 sky = mix(horizon, midSky, smoothstep(-0.02, 0.24, y));\n  sky = mix(sky, zenith, smoothstep(0.18, 0.78, y));\n\n  // Mie halo & blazing golden sun disk\n  float halo = pow(sunCos, 6.0) * 0.85 + pow(sunCos, 48.0) * 1.4;\n  float disk = smoothstep(0.9992, 0.99985, sunCos);\n  sky += vec3(1.45, 0.88, 0.42) * halo + vec3(5.5, 4.2, 2.6) * disk;\n\n  // High golden-hour cloud strata\n  if (dir.y > 0.01) {\n    vec2 cloudUv = dir.xz / (dir.y + 0.16) * 1.35 + vec2(uTime * 0.008, -uTime * 0.004);\n    float c = fbm(cloudUv * 1.6);\n    float cMask = smoothstep(0.42, 0.78, c) * smoothstep(0.01, 0.22, dir.y) * (1.0 - smoothstep(0.55, 0.95, dir.y));\n    vec3 cCol = mix(vec3(0.32, 0.28, 0.36), vec3(1.65, 1.02, 0.56), pow(sunCos, 2.2) * 0.75 + 0.25);\n    sky = mix(sky, cCol, cMask * 0.62);\n  }\n\n  // Volumetric crepuscular god-ray shafts radiating from sun\n  float rayAngle = atan(dir.y - sunD.y, dot(normalize(vec2(dir.x, dir.z) + 0.0001), normalize(vec2(-sunD.z, sunD.x))));\n  float shafts = fbm(vec2(rayAngle * 7.5 + uTime * 0.03, sunCos * 2.5));\n  float shaftMask = pow(sunCos, 2.8) * smoothstep(0.32, 0.76, shafts) * smoothstep(-0.08, 0.25, dir.y);\n  sky += vec3(1.65, 0.92, 0.38) * shaftMask * (0.58 + uCollapseDust * 0.32);\n\n  // Subtle dust-haze warming when megastructure collapses\n  sky = mix(sky, vec3(0.92, 0.60, 0.36), uCollapseDust * 0.24 * exp(-max(dir.y, 0.0) * 4.0));\n\n  fragColor = vec4(sky, 1.0);\n}\n","oceanVert":"#version 300 es\nprecision highp float;\n\nlayout(location = 0) in vec2 aGrid; // -1..1\n\nuniform mat4 uViewProj;\nuniform vec3 uCamPos;\n\nout vec3 vWorldPos;\n\nvoid main() {\n  // Follow camera XZ on a huge 2600m ocean plane\n  vec2 xz = aGrid * 4600.0 + floor(uCamPos.xz * 0.02) * 50.0;\n  vec3 wp = vec3(xz.x, 0.0, xz.y);\n  vWorldPos = wp;\n  gl_Position = uViewProj * vec4(wp, 1.0);\n}\n","oceanFrag":"#version 300 es\nprecision highp float;\n\nin vec3 vWorldPos;\n\nuniform vec3 uCamPos;\nuniform vec3 uSunDir;\nuniform float uTime;\nuniform vec4 uSplashes[16]; // xy = worldXZ, z = age (sec), w = strength (0 = inactive)\nuniform float uTowerHeight; // intact height for approximate silhouette reflection\n\nout vec4 fragColor;\n\nfloat hash21(vec2 p) {\n  p = fract(p * vec2(127.1, 311.7));\n  p += dot(p, p + 34.5);\n  return fract(p.x * p.y);\n}\n\nfloat noise2(vec2 p) {\n  vec2 i = floor(p);\n  vec2 f = fract(p);\n  f = f * f * (3.0 - 2.0 * f);\n  return mix(\n    mix(hash21(i), hash21(i + vec2(1,0)), f.x),\n    mix(hash21(i + vec2(0,1)), hash21(i + vec2(1,1)), f.x),\n    f.y\n  );\n}\n\nfloat waveHeight(vec2 p, float t) {\n  float h = 0.0;\n  h += sin(p.x * 0.08 + t * 0.9 + p.y * 0.04) * 0.32;\n  h += sin(p.y * 0.11 - t * 1.15 + p.x * 0.06) * 0.24;\n  h += (noise2(p * 0.14 + vec2(t * 0.35, -t * 0.25)) - 0.5) * 0.35;\n  h += (noise2(p * 0.42 + vec2(-t * 0.55, t * 0.48)) - 0.5) * 0.14;\n  return h;\n}\n\nvoid main() {\n  vec2 p = vWorldPos.xz;\n  float eps = 0.65;\n  float h0 = waveHeight(p, uTime);\n  float hx = waveHeight(p + vec2(eps, 0.0), uTime);\n  float hz = waveHeight(p + vec2(0.0, eps), uTime);\n\n  // Dynamic expanding radial splash rings from falling masonry & bells\n  float splashFoam = 0.0;\n  vec2 splashGrad = vec2(0.0);\n  for (int i = 0; i < 16; i++) {\n    vec4 sp = uSplashes[i];\n    if (sp.w <= 0.01) continue;\n    vec2 d = p - sp.xy;\n    float dist = length(d);\n    float age = sp.z;\n    float radius = age * 26.0 + 3.0;\n    float ringW = 4.5 + age * 2.2;\n    float env = exp(-abs(dist - radius) / ringW) * exp(-age * 0.42) * sp.w;\n    float ripple = sin((dist - radius) * 0.85) * env;\n    vec2 dir = dist > 0.01 ? d / dist : vec2(1.0, 0.0);\n    splashGrad += dir * ripple * 1.65;\n    // Center boiling whitewater + expanding crest foam\n    float centerFoam = exp(-dist * dist / (110.0 + age * 90.0)) * exp(-age * 0.55) * sp.w;\n    splashFoam += clamp(env * 0.9 + centerFoam * 1.35, 0.0, 1.5);\n  }\n\n  vec3 N = normalize(vec3((h0 - hx) / eps - splashGrad.x, 1.35, (h0 - hz) / eps - splashGrad.y));\n  vec3 V = normalize(uCamPos - vWorldPos);\n  vec3 L = normalize(uSunDir);\n  vec3 R = reflect(-V, N);\n\n  float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 4.6);\n\n  // Reflected golden-hour sky\n  float rSun = max(dot(R, L), 0.0);\n  vec3 skyRefl = mix(vec3(0.95, 0.56, 0.30), vec3(0.16, 0.24, 0.42), smoothstep(0.0, 0.55, max(R.y, 0.0)));\n  skyRefl += vec3(1.8, 1.05, 0.48) * pow(rSun, 12.0) * 0.85;\n  skyRefl += vec3(4.2, 2.8, 1.5) * pow(rSun, 180.0) * 1.6;\n\n  // Approximate spire shadow/reflection column on water\n  float towerDist = length(p);\n  float towerRefl = exp(-abs(dot(normalize(p + 0.001), normalize(vec2(-uCamPos.z, uCamPos.x) + 0.001))) * 9.0)\n                  * smoothstep(18.0, 48.0, towerDist) * (1.0 - smoothstep(120.0, 320.0, towerDist))\n                  * clamp(uTowerHeight / 220.0, 0.0, 1.0);\n  skyRefl *= (1.0 - towerRefl * 0.42);\n\n  // Deep abyssal teal-indigo water base\n  vec3 waterBase = vec3(0.04, 0.07, 0.11);\n  vec3 col = mix(waterBase, skyRefl, fresnel);\n\n  // Whitewater sea-foam around tower base & splash rings\n  float baseFoam = exp(-abs(towerDist - 36.0) * 0.14) * (0.45 + 0.55 * noise2(p * 0.25 + uTime * 0.4));\n  float foam = clamp(splashFoam + baseFoam * 0.38, 0.0, 1.0);\n  vec3 foamCol = mix(vec3(0.85, 0.78, 0.72), vec3(1.35, 1.08, 0.82), pow(max(dot(-V, L), 0.0), 2.0));\n  col = mix(col, foamCol, foam * 0.82);\n\n  // Horizon golden mist blend\n  float dist = length(uCamPos - vWorldPos);\n  float fog = 1.0 - exp(-dist * 0.00165);\n  float sunAlign = pow(max(dot(-V, L), 0.0), 5.0);\n  vec3 fogCol = mix(vec3(0.42, 0.38, 0.44), vec3(1.12, 0.68, 0.36), sunAlign * 0.72 + 0.28);\n  col = mix(col, fogCol, clamp(fog, 0.0, 0.96));\n\n  fragColor = vec4(col, 1.0);\n}\n","dustVert":"#version 300 es\nprecision highp float;\n\nlayout(location = 0) in vec2 aQuad;     // -0.5..0.5\nlayout(location = 1) in vec4 aDustPos;  // xyz = worldPos, w = size\nlayout(location = 2) in vec4 aDustMeta; // x = alpha, y = ageNorm (0..1), z = seed, w = kind (0 dust, 1 sea spray, 2 debris streak)\n\nuniform mat4 uViewProj;\nuniform vec3 uCamRight;\nuniform vec3 uCamUp;\n\nout vec2 vUv;\nout float vAlpha;\nout float vAge;\nout float vSeed;\nout float vKind;\nout vec3 vWorldPos;\n\nvoid main() {\n  if (aDustMeta.x <= 0.005) {\n    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n    return;\n  }\n  float ang = aDustMeta.z * 6.28318 + aDustMeta.y * 1.4;\n  float c = cos(ang), s = sin(ang);\n  vec2 rotQ = vec2(aQuad.x * c - aQuad.y * s, aQuad.x * s + aQuad.y * c);\n  vec2 stretch = aDustMeta.w > 1.5 ? vec2(rotQ.x * 2.4, rotQ.y * 0.28) : rotQ;\n\n  vec3 wp = aDustPos.xyz + (uCamRight * stretch.x + uCamUp * stretch.y) * aDustPos.w;\n  vUv = aQuad + 0.5;\n  vAlpha = aDustMeta.x;\n  vAge = aDustMeta.y;\n  vSeed = aDustMeta.z;\n  vKind = aDustMeta.w;\n  vWorldPos = wp;\n\n  gl_Position = uViewProj * vec4(wp, 1.0);\n}\n","dustFrag":"#version 300 es\nprecision highp float;\n\nin vec2 vUv;\nin float vAlpha;\nin float vAge;\nin float vSeed;\nin float vKind;\nin vec3 vWorldPos;\n\nuniform vec3 uCamPos;\nuniform vec3 uSunDir;\nuniform float uTime;\n\nout vec4 fragColor;\n\nfloat hash21(vec2 p) {\n  p = fract(p * vec2(127.1, 311.7));\n  p += dot(p, p + 41.2);\n  return fract(p.x * p.y);\n}\n\nfloat n2(vec2 p) {\n  vec2 i = floor(p);\n  vec2 f = fract(p);\n  f = f * f * (3.0 - 2.0 * f);\n  return mix(\n    mix(hash21(i), hash21(i + vec2(1,0)), f.x),\n    mix(hash21(i + vec2(0,1)), hash21(i + vec2(1,1)), f.x),\n    f.y\n  );\n}\n\nfloat fbm(vec2 p) {\n  return n2(p) * 0.55 + n2(p * 2.13 + 7.1) * 0.30 + n2(p * 4.27 + 19.3) * 0.15;\n}\n\nvoid main() {\n  vec2 c = vUv * 2.0 - 1.0;\n  float r2 = dot(c, c);\n  if (r2 > 1.0) discard;\n\n  float turb = fbm(vUv * 3.6 + vec2(vSeed * 17.0, vAge * 1.1));\n  float radial = smoothstep(1.0, 0.08, r2);\n  float density = pow(radial, 1.35) * smoothstep(0.34, 0.84, turb + radial * 0.24);\n\n  vec3 V = normalize(vWorldPos - uCamPos);\n  vec3 L = normalize(uSunDir);\n  float fwdScatter = pow(max(dot(V, L), 0.0), 3.0);\n\n  // Pseudo-3D lighting across billboard puff\n  float topLit = clamp(vUv.y * 0.75 + 0.25 + (1.0 - r2) * 0.25, 0.0, 1.0);\n\n  vec3 col;\n  if (vKind < 0.5) {\n    // Golden-hour sunlit masonry dust avalanche\n    vec3 shadowCol = vec3(0.16, 0.12, 0.12);\n    vec3 litCol = vec3(1.25, 0.78, 0.42);\n    col = mix(shadowCol, litCol, topLit * 0.65 + fwdScatter * 0.55);\n  } else if (vKind < 1.5) {\n    // Luminous ocean splash spray plume\n    vec3 shadowCol = vec3(0.45, 0.48, 0.56);\n    vec3 litCol = vec3(1.38, 1.12, 0.88);\n    col = mix(shadowCol, litCol, topLit * 0.7 + fwdScatter * 0.45);\n  } else {\n    // Golden lens debris streak\n    col = vec3(1.6, 1.05, 0.55);\n    density = radial * 0.85;\n  }\n\n  float a = density * vAlpha;\n  if (a < 0.008) discard;\n  fragColor = vec4(col, a);\n}\n","postVert":"#version 300 es\nprecision highp float;\nout vec2 vUv;\nvoid main() {\n  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n  vUv = p;\n  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n}\n","brightFrag":"#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform sampler2D uScene;\nout vec4 fragColor;\nvoid main() {\n  vec3 c = texture(uScene, vUv).rgb;\n  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));\n  float soft = smoothstep(0.95, 1.85, lum);\n  fragColor = vec4(c * soft, 1.0);\n}\n","blurFrag":"#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform sampler2D uTex;\nuniform vec2 uDir;\nout vec4 fragColor;\nvoid main() {\n  vec3 sum = texture(uTex, vUv).rgb * 0.227027;\n  vec2 off1 = uDir * 1.384615;\n  vec2 off2 = uDir * 3.230769;\n  sum += (texture(uTex, vUv + off1).rgb + texture(uTex, vUv - off1).rgb) * 0.316216;\n  sum += (texture(uTex, vUv + off2).rgb + texture(uTex, vUv - off2).rgb) * 0.070270;\n  fragColor = vec4(sum, 1.0);\n}\n","compositeFrag":"#version 300 es\nprecision highp float;\nin vec2 vUv;\nuniform sampler2D uScene;\nuniform sampler2D uBloom;\nuniform float uBulletTime; // 0..1\nuniform float uShock;      // 0..1 transient shockwave aberration\nuniform vec2 uSunScreen;   // 0..1 screen pos of sun\nuniform float uSunVis;     // 0..1\n\nout vec4 fragColor;\n\nvec3 aces(vec3 x) {\n  const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;\n  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);\n}\n\nvoid main() {\n  vec2 centered = vUv - 0.5;\n  float r2 = dot(centered, centered);\n\n  // Subtle chromatic dispersion on shockwave & bullet-time edges\n  float ca = (uShock * 0.008 + uBulletTime * 0.0035) * r2 * 2.5;\n  vec3 scene;\n  scene.r = texture(uScene, vUv + centered * ca).r;\n  scene.g = texture(uScene, vUv).g;\n  scene.b = texture(uScene, vUv - centered * ca).b;\n\n  vec3 bloom = texture(uBloom, vUv).rgb;\n\n  // Screen-space radial golden-hour god-ray scatter from sun\n  vec3 rays = vec3(0.0);\n  if (uSunVis > 0.01) {\n    vec2 delta = (vUv - uSunScreen) * (1.0 / 12.0) * 0.55;\n    vec2 uv = vUv;\n    float w = 0.14;\n    for (int i = 0; i < 10; i++) {\n      uv -= delta;\n      rays += texture(uBloom, clamp(uv, 0.002, 0.998)).rgb * w;\n      w *= 0.88;\n    }\n    rays *= uSunVis * 0.42;\n  }\n\n  vec3 col = scene + bloom * 0.52 + rays;\n\n  // Subtle atmospheric golden-cool contrast shift during 1/50th bullet-time\n  if (uBulletTime > 0.01) {\n    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));\n    vec3 btTint = mix(vec3(0.88, 0.96, 1.12), vec3(1.14, 1.02, 0.86), smoothstep(0.2, 1.2, lum));\n    col = mix(col, col * btTint * 1.06, uBulletTime * 0.55);\n  }\n\n  // ACES filmic tone-mapping + gamma\n  col = aces(col * 0.95);\n  col = pow(col, vec3(1.0 / 2.2));\n\n  // Cinematic subtle vignette\n  float vig = 1.0 - r2 * (0.48 + uBulletTime * 0.25);\n  col *= clamp(vig, 0.55, 1.0);\n\n  fragColor = vec4(col, 1.0);\n}\n"};
+
+const TIERS = 24;
+const SECTORS = 8;
+const TIER_H = 10.6; // 24 * 10.6 = 254.4 units (~1,020m at 4m/unit)
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function quatFromEuler(rx, ry, rz) {
+  const cx = Math.cos(rx * 0.5), sx = Math.sin(rx * 0.5);
+  const cy = Math.cos(ry * 0.5), sy = Math.sin(ry * 0.5);
+  const cz = Math.cos(rz * 0.5), sz = Math.sin(rz * 0.5);
+  return [
+    sx * cy * cz - cx * sy * sz,
+    cx * sy * cz + sx * cy * sz,
+    cx * cy * sz - sx * sy * cz,
+    cx * cy * cz + sx * sy * sz
+  ];
+}
+
+function buildMegastructure(targetBlocks) {
+  const rand = mulberry32(20261227);
+  const homePos = [];
+  const scaleType = [];
+  const homeRot = [];
+  const seeds = [];
+
+  function pushBlock(x, y, z, sx, sy, sz, matType, tier, sector, rx, ry, rz) {
+    if (homePos.length / 4 >= targetBlocks) return;
+    homePos.push(x, y, z, tier * SECTORS + sector);
+    scaleType.push(sx, sy, sz, matType);
+    const q = quatFromEuler(rx || 0, ry || 0, rz || 0);
+    homeRot.push(q[0], q[1], q[2], q[3]);
+    seeds.push(rand());
+  }
+
+  const hi = targetBlocks >= 28000;
+
+  for (let t = 0; t < TIERS; t++) {
+    const hNorm = t / (TIERS - 1);
+    const yBase = t * TIER_H;
+    const coreR = 33.0 * Math.pow(1.0 - hNorm * 0.72, 1.15) + 4.8;
+    const spiralTwist = t * 0.25;
+
+    // 1. Central tapered brutalist-gothic core masonry (outer + inner structural courses)
+    const wallRings = hi ? 8 : 6;
+    const wallCols = Math.max(40, Math.round((hi ? 132 : 92) * (1.0 - hNorm * 0.46)));
+    const blockW = (2 * Math.PI * coreR / wallCols) * 0.94;
+    const blockH = TIER_H / wallRings;
+
+    for (let r = 0; r < wallRings; r++) {
+      const y = yBase + (r + 0.5) * blockH;
+      for (let c = 0; c < wallCols; c++) {
+        const ang = (c / wallCols) * Math.PI * 2 + spiralTwist * 0.35;
+        // Tall gothic lancet arch window openings
+        const mod = c % 6;
+        if (r > 0 && r < wallRings - 1 && (mod === 2 || mod === 3) && t > 1 && t < TIERS - 1) continue;
+        const sector = Math.floor((((ang % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2) * SECTORS) % SECTORS;
+        const jitter = (rand() - 0.5) * 0.14;
+        const mat = (r === 0 || r === wallRings - 1) ? 1.0 : ((c % 6 === 0) ? 2.0 : 0.0);
+        pushBlock(
+          Math.cos(ang) * (coreR + jitter),
+          y,
+          Math.sin(ang) * (coreR + jitter),
+          blockW, blockH * 0.94, 2.2 + (1.0 - hNorm) * 1.4,
+          mat, t, sector, 0, -ang + Math.PI * 0.5, 0
+        );
+      }
+    }
+
+    // 2. Ascending Spiral Rampart & Gothic Colonnade wrapping the spire
+    const spiralSteps = Math.max(32, Math.round((hi ? 104 : 74) * (1.0 - hNorm * 0.42)));
+    for (let s = 0; s < spiralSteps; s++) {
+      const frac = s / spiralSteps;
+      const ang = spiralTwist + frac * Math.PI * 2 * 0.56;
+      const rampR = coreR + 6.8 * (1.0 - hNorm * 0.52);
+      const y = yBase + frac * TIER_H;
+      const sector = Math.floor((((ang % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2) * SECTORS) % SECTORS;
+      // Ramp deck blocks (inner + outer parapet)
+      pushBlock(
+        Math.cos(ang) * rampR, y, Math.sin(ang) * rampR,
+        2.6 * (1.0 - hNorm * 0.35), 1.15, 4.6 * (1.0 - hNorm * 0.38),
+        1.0, t, sector, 0.11, -ang + Math.PI * 0.5, 0
+      );
+      if (s % 2 === 0) {
+        pushBlock(
+          Math.cos(ang) * (rampR + 2.1 * (1.0 - hNorm * 0.4)), y + 1.1, Math.sin(ang) * (rampR + 2.1 * (1.0 - hNorm * 0.4)),
+          1.4, 1.4, 0.9,
+          2.0, t, sector, 0, -ang + Math.PI * 0.5, 0
+        );
+      }
+      if (s % 3 === 0) {
+        pushBlock(
+          Math.cos(ang) * (rampR + 1.9), y + 2.9, Math.sin(ang) * (rampR + 1.9),
+          0.95, 4.6, 0.95,
+          2.0, t, sector, 0, -ang, 0
+        );
+      }
+    }
+
+    // 3. 8 Massive Radial Flying Buttresses, Outer Piers & Hanging Bridge Spans
+    if (t < 20) {
+      const buttReach = (24.0 - t * 0.96) * (1.0 - hNorm * 0.22);
+      for (let sec = 0; sec < SECTORS; sec++) {
+        const ang = (sec / SECTORS) * Math.PI * 2 + spiralTwist * 0.22;
+        const cosA = Math.cos(ang), sinA = Math.sin(ang);
+        const outerR = coreR + buttReach;
+
+        // Outer vertical buttress pier (stacked ashlar courses)
+        const pierSegs = hi ? 11 : 8;
+        for (let k = 0; k < pierSegs; k++) {
+          const py = yBase + (k + 0.5) * (TIER_H / pierSegs);
+          pushBlock(
+            cosA * outerR, py, sinA * outerR,
+            2.9 * (1.0 - hNorm * 0.35), (TIER_H / pierSegs) * 0.94, 4.0 * (1.0 - hNorm * 0.35),
+            k === pierSegs - 1 ? 1.0 : 2.0, t, sec, 0, -ang, 0
+          );
+        }
+
+        // Double diagonal flying buttress arch ribs
+        const ribSegs = hi ? 15 : 11;
+        for (let k = 0; k < ribSegs; k++) {
+          const f = (k + 0.5) / ribSegs;
+          const rr = coreR + buttReach * f;
+          const archLift = Math.sin(f * Math.PI) * 3.8;
+          const ry = yBase + (1.0 - f) * TIER_H * 0.85 + archLift + 1.0;
+          pushBlock(
+            cosA * rr, ry, sinA * rr,
+            2.0, 1.45, (buttReach / ribSegs) * 1.18,
+            2.0, t, sec, 0.36 * (1.0 - f), -ang + Math.PI * 0.5, 0
+          );
+          if (hi && t < 13 && k % 2 === 0) {
+            pushBlock(
+              cosA * rr, ry - 3.6, sinA * rr,
+              1.6, 1.15, (buttReach / ribSegs) * 1.15,
+              0.0, t, sec, 0.25 * (1.0 - f), -ang + Math.PI * 0.5, 0
+            );
+          }
+        }
+
+        // Hanging Bridge Spans connecting adjacent outer buttress piers
+        if (t >= 2 && t <= 16 && (t % 2 === 0)) {
+          const nextAng = ((sec + 1) / SECTORS) * Math.PI * 2 + spiralTwist * 0.22;
+          const bridgeSegs = hi ? 16 : 9;
+          const p0x = cosA * outerR, p0z = sinA * outerR;
+          const p1x = Math.cos(nextAng) * outerR, p1z = Math.sin(nextAng) * outerR;
+          const bAng = Math.atan2(p1z - p0z, p1x - p0x);
+          const spanLen = Math.hypot(p1x - p0x, p1z - p0z);
+          for (let b = 1; b < bridgeSegs; b++) {
+            const f = b / bridgeSegs;
+            const sag = -Math.sin(f * Math.PI) * 3.1;
+            const bx = p0x + (p1x - p0x) * f;
+            const bz = p0z + (p1z - p0z) * f;
+            const by = yBase + TIER_H * 0.55 + sag;
+            pushBlock(
+              bx, by, bz,
+              (spanLen / bridgeSegs) * 1.04, 1.25, 2.4,
+              3.0, t, sec, 0, -bAng, 0
+            );
+          }
+        }
+      }
+    }
+
+    // 4. Gilded Cathedral Trim & Belfry Pinnacle Ribs on Upper Tiers
+    if (t >= 13) {
+      for (let sec = 0; sec < SECTORS; sec++) {
+        const ang = (sec / SECTORS) * Math.PI * 2 + spiralTwist * 0.35;
+        const r = coreR + 1.9;
+        for (let k = 0; k < (hi ? 4 : 2); k++) {
+          pushBlock(
+            Math.cos(ang) * r, yBase + (k + 0.5) * (TIER_H / (hi ? 4 : 2)), Math.sin(ang) * r,
+            1.2, (TIER_H / (hi ? 4 : 2)) * 0.92, 1.2,
+            4.0, t, sec, 0, -ang, 0
+          );
+        }
+      }
+    }
+  }
+
+  // 5. Apex Gothic Needle Crown (top tier 23)
+  for (let i = 0; i < 26; i++) {
+    const f = i / 25;
+    const y = TIERS * TIER_H + i * 1.9;
+    const r = Math.max(0.45, (1.0 - f) * 5.6);
+    for (let s = 0; s < 6; s++) {
+      const ang = (s / 6) * Math.PI * 2 + i * 0.16;
+      pushBlock(
+        Math.cos(ang) * r, y, Math.sin(ang) * r,
+        1.35 * (1.0 - f * 0.55), 2.0, 1.35 * (1.0 - f * 0.55),
+        i > 15 ? 4.0 : 2.0, TIERS - 1, Math.floor((s / 6) * SECTORS), 0, -ang, 0
+      );
+    }
+  }
+
+  const count = homePos.length / 4;
+  return {
+    count,
+    homePos: new Float32Array(homePos),
+    scaleType: new Float32Array(scaleType),
+    homeRot: new Float32Array(homeRot),
+    seeds: new Float32Array(seeds)
+  };
+}
+
+function buildBellMesh() {
+  const segs = 24;
+  const profile = [
+    [0.0, 4.6], [1.1, 4.5], [1.5, 3.8], [1.8, 2.4],
+    [2.3, 1.0], [3.1, -0.4], [3.9, -1.6], [4.3, -2.2],
+    [3.8, -2.35], [3.2, -1.6], [2.4, -0.3], [1.6, 1.8], [0.0, 3.6]
+  ];
+  const pos = [], norm = [], idx = [];
+  for (let i = 0; i < profile.length; i++) {
+    const [r, y] = profile[i];
+    const prev = profile[Math.max(0, i - 1)];
+    const next = profile[Math.min(profile.length - 1, i + 1)];
+    const dr = next[0] - prev[0];
+    const dy = next[1] - prev[1];
+    const nl = Math.hypot(dy, -dr) || 1;
+    const nr = dy / nl, ny = -dr / nl;
+    for (let s = 0; s <= segs; s++) {
+      const a = (s / segs) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      pos.push(ca * r, y, sa * r);
+      norm.push(ca * nr, ny, sa * nr);
+    }
+  }
+  const stride = segs + 1;
+  for (let i = 0; i < profile.length - 1; i++) {
+    for (let s = 0; s < segs; s++) {
+      const a = i * stride + s;
+      const b = a + stride;
+      idx.push(a, b, a + 1, a + 1, b, b + 1);
+    }
+  }
+  return {
+    positions: new Float32Array(pos),
+    normals: new Float32Array(norm),
+    indices: new Uint16Array(idx)
+  };
+}
+
+function createBells() {
+  const bells = [];
+  const specs = [
+    { tier: 19, sec: 0, scale: 1.55, freq: 118 },
+    { tier: 19, sec: 2, scale: 1.45, freq: 132 },
+    { tier: 19, sec: 4, scale: 1.50, freq: 124 },
+    { tier: 19, sec: 6, scale: 1.40, freq: 146 },
+    { tier: 15, sec: 1, scale: 1.85, freq: 92 },
+    { tier: 15, sec: 3, scale: 1.75, freq: 98 },
+    { tier: 15, sec: 5, scale: 1.80, freq: 87 },
+    { tier: 15, sec: 7, scale: 1.70, freq: 104 },
+    { tier: 10, sec: 0, scale: 2.15, freq: 73 },
+    { tier: 10, sec: 4, scale: 2.10, freq: 78 },
+    { tier: 6,  sec: 2, scale: 2.35, freq: 65 },
+    { tier: 6,  sec: 6, scale: 2.30, freq: 69 }
+  ];
+  for (let i = 0; i < specs.length; i++) {
+    const sp = specs[i];
+    const hNorm = sp.tier / (TIERS - 1);
+    const coreR = 33.0 * Math.pow(1.0 - hNorm * 0.72, 1.15) + 4.8;
+    const ang = (sp.sec / SECTORS) * Math.PI * 2 + sp.tier * 0.25 * 0.22;
+    const r = coreR + 11.2 * (1.0 - hNorm * 0.35);
+    const y = sp.tier * TIER_H + 5.5;
+    bells.push({
+      id: i,
+      tier: sp.tier,
+      sector: sp.sec,
+      homePos: [Math.cos(ang) * r, y, Math.sin(ang) * r],
+      pos: [Math.cos(ang) * r, y, Math.sin(ang) * r],
+      vel: [0, 0, 0],
+      swing: (i % 2 === 0 ? 1 : -1) * 0.06,
+      swingVel: 0,
+      rot: [0, -ang, 0],
+      angVel: [0, 0, 0],
+      scale: sp.scale,
+      freq: sp.freq,
+      detached: false,
+      splashed: false,
+      tollTimer: 0.4 + i * 0.3,
+      tollGlow: 0
+    });
+  }
+  return bells;
+}
+
+class StructuralGraph {
+  constructor() {
+    this.texData = new Float32Array(TIERS * 16 * 4);
+    this.reset();
+  }
+
+  reset() {
+    this.nodes = [];
+    for (let t = 0; t < TIERS; t++) {
+      for (let s = 0; s < SECTORS; s++) {
+        this.nodes.push({
+          tier: t, sector: s, status: 0,
+          leanAngle: 0, leanVel: 0,
+          leanAxisX: 1, leanAxisZ: 0,
+          pivotY: t * TIER_H, dropY: 0,
+          blastMag: 0, failDelay: -1, collapsedAt: -1
+        });
+      }
+    }
+    this.collapsing = false;
+    this.collapseAge = 0;
+    this.settledAge = 0;
+    this.reconstruct = 0;
+    this.shearedTier = -1;
+    this.shearedSector = -1;
+    this.shearStress = 0;
+    this.shearPos = [28, 60, 0];
+    this.activeFallingTiers = 0;
+    this.totalShearedNodes = 0;
+    this.intactTopHeight = TIERS * TIER_H;
+    this.syncTexture();
+  }
+
+  triggerShear(tier, sector, worldPos) {
+    tier = Math.max(1, Math.min(TIERS - 3, tier | 0));
+    sector = ((sector % SECTORS) + SECTORS) % SECTORS;
+    this.collapsing = true;
+    this.shearedTier = tier;
+    this.shearedSector = sector;
+    if (worldPos) this.shearPos = [worldPos[0], worldPos[1], worldPos[2]];
+
+    const gapAng = (sector / SECTORS) * Math.PI * 2 + tier * 0.25 * 0.22;
+    const axisX = -Math.sin(gapAng);
+    const axisZ = Math.cos(gapAng);
+
+    for (let t = 0; t < TIERS; t++) {
+      for (let s = 0; s < SECTORS; s++) {
+        const n = this.nodes[t * SECTORS + s];
+        const secDist = Math.min(Math.abs(s - sector), SECTORS - Math.abs(s - sector));
+        if (t === tier) {
+          n.failDelay = secDist * 0.14;
+          n.blastMag = 14.5 - secDist * 1.5;
+          n.leanAxisX = axisX;
+          n.leanAxisZ = axisZ;
+          n.pivotY = tier * TIER_H;
+        } else if (t > tier) {
+          // Monumental slow-leaning upper spire before progressive buckling & shattering
+          const dt = t - tier;
+          n.leanAxisX = axisX;
+          n.leanAxisZ = axisZ;
+          n.pivotY = tier * TIER_H;
+          n.failDelay = 1.45 + dt * 0.52 + secDist * 0.24;
+          n.blastMag = 8.0 + dt * 0.42;
+        } else {
+          // Lower tiers crushed progressively by descending upper masonry
+          const dt = tier - t;
+          n.leanAxisX = -axisX;
+          n.leanAxisZ = -axisZ;
+          n.pivotY = Math.max(0, (t - 1) * TIER_H);
+          n.failDelay = 2.4 + dt * 0.72 + secDist * 0.24;
+          n.blastMag = 10.5 + dt * 0.55;
+        }
+      }
+    }
+  }
+
+  step(dt, onNodeShear, onSplash) {
+    if (!this.collapsing) {
+      this.syncTexture();
+      return;
+    }
+
+    this.collapseAge += dt;
+    let shearedCount = 0;
+    let highestIntact = 0;
+    let activeTiers = 0;
+
+    for (let i = 0; i < this.nodes.length; i++) {
+      const n = this.nodes[i];
+      if (n.status >= 1.0) {
+        shearedCount++;
+        if (this.collapseAge - n.collapsedAt < 7.5) activeTiers++;
+        continue;
+      }
+
+      if (n.tier * TIER_H > highestIntact) highestIntact = n.tier * TIER_H;
+
+      if (n.failDelay >= 0) {
+        if (n.tier > this.shearedTier) {
+          const leanAccel = 0.22 + (n.tier - this.shearedTier) * 0.012;
+          n.leanVel = Math.min(n.leanVel + leanAccel * dt, 0.55);
+          n.leanAngle += n.leanVel * dt;
+          n.dropY += n.leanVel * 5.2 * dt;
+        }
+        if (n.failDelay < 1.1) {
+          n.status = Math.max(n.status, 1.0 - n.failDelay / 1.1);
+        }
+        n.failDelay -= dt;
+        if (n.failDelay <= 0) {
+          n.status = 1.0;
+          n.collapsedAt = this.collapseAge;
+          shearedCount++;
+          if (onNodeShear) onNodeShear(n);
+          if (onSplash) {
+            const hNorm = n.tier / (TIERS - 1);
+            const r = 33.0 * Math.pow(1.0 - hNorm * 0.72, 1.15) + 14.0 + Math.random() * 26.0;
+            const ang = (n.sector / SECTORS) * Math.PI * 2 + n.tier * 0.25 * 0.22;
+            const fallTime = Math.sqrt(Math.max(5, n.tier * TIER_H) / 9.5);
+            onSplash(Math.cos(ang) * r, Math.sin(ang) * r, fallTime, 0.7 + hNorm * 0.75);
+          }
+        }
+      }
+    }
+
+    this.totalShearedNodes = shearedCount;
+    this.activeFallingTiers = activeTiers;
+    this.intactTopHeight = highestIntact;
+
+    if (shearedCount >= this.nodes.length) {
+      this.settledAge += dt;
+    }
+
+    this.syncTexture();
+  }
+
+  syncTexture() {
+    const d = this.texData;
+    for (let t = 0; t < TIERS; t++) {
+      for (let s = 0; s < SECTORS; s++) {
+        const n = this.nodes[t * SECTORS + s];
+        const idxA = (s * TIERS + t) * 4;
+        d[idxA] = n.leanAngle;
+        d[idxA + 1] = n.leanAxisX;
+        d[idxA + 2] = n.leanAxisZ;
+        d[idxA + 3] = n.status;
+        const idxB = ((s + 8) * TIERS + t) * 4;
+        d[idxB] = n.pivotY;
+        d[idxB + 1] = n.dropY;
+        d[idxB + 2] = n.blastMag;
+        d[idxB + 3] = n.leanVel;
+      }
+    }
+  }
+}
+
+
+class BabelAudio {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.btFilter = null;
+    this.windGain = null;
+    this.windFilter = null;
+    this.groanGain = null;
+    this.groanOsc = null;
+    this.groanSub = null;
+    this.rumbleGain = null;
+    this.rumbleFilter = null;
+    this.noiseBuf = null;
+    this.unlocked = false;
+    this.timeScale = 1.0;
+  }
+
+  unlock() {
+    if (this.unlocked) {
+      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      this.ctx = new AC();
+      this.unlocked = true;
+
+      // Master bus -> bullet-time lowpass warp -> compressor -> destination
+      this.master = this.ctx.createGain();
+      this.master.gain.value = 0.72;
+
+      this.btFilter = this.ctx.createBiquadFilter();
+      this.btFilter.type = 'lowpass';
+      this.btFilter.frequency.value = 18000;
+      this.btFilter.Q.value = 0.85;
+
+      const comp = this.ctx.createDynamicsCompressor();
+      comp.threshold.value = -10;
+      comp.ratio.value = 4;
+
+      this.master.connect(this.btFilter);
+      this.btFilter.connect(comp);
+      comp.connect(this.ctx.destination);
+
+      // Shared 4-second pink/brown noise buffer
+      const sr = this.ctx.sampleRate;
+      const len = sr * 4;
+      this.noiseBuf = this.ctx.createBuffer(2, len, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = this.noiseBuf.getChannelData(ch);
+        let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+        for (let i = 0; i < len; i++) {
+          const w = Math.random() * 2 - 1;
+          b0 = 0.99886 * b0 + w * 0.0555179;
+          b1 = 0.99332 * b1 + w * 0.0750759;
+          b2 = 0.96900 * b2 + w * 0.1538520;
+          b3 = 0.86650 * b3 + w * 0.3104856;
+          b4 = 0.55000 * b4 + w * 0.5329522;
+          b5 = -0.7616 * b5 - w * 0.0168980;
+          d[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.06;
+          b6 = w * 0.115926;
+        }
+      }
+
+      // 1. High-altitude wind whistling through stone arches
+      const windSrc = this.ctx.createBufferSource();
+      windSrc.buffer = this.noiseBuf;
+      windSrc.loop = true;
+      this.windFilter = this.ctx.createBiquadFilter();
+      this.windFilter.type = 'bandpass';
+      this.windFilter.frequency.value = 360;
+      this.windFilter.Q.value = 3.2;
+      this.windGain = this.ctx.createGain();
+      this.windGain.gain.value = 0.14;
+      windSrc.connect(this.windFilter);
+      this.windFilter.connect(this.windGain);
+      this.windGain.connect(this.master);
+      windSrc.start();
+
+      // 2. Deep stone-groaning seismic tension synth
+      this.groanOsc = this.ctx.createOscillator();
+      this.groanOsc.type = 'sawtooth';
+      this.groanOsc.frequency.value = 46;
+      this.groanSub = this.ctx.createOscillator();
+      this.groanSub.type = 'sine';
+      this.groanSub.frequency.value = 28;
+      const gFilt = this.ctx.createBiquadFilter();
+      gFilt.type = 'lowpass';
+      gFilt.frequency.value = 140;
+      gFilt.Q.value = 4.5;
+      this.groanGain = this.ctx.createGain();
+      this.groanGain.gain.value = 0.0001;
+      this.groanOsc.connect(gFilt);
+      this.groanSub.connect(gFilt);
+      gFilt.connect(this.groanGain);
+      this.groanGain.connect(this.master);
+      this.groanOsc.start();
+      this.groanSub.start();
+
+      // 3. Continuous cascading masonry crush rumble bed
+      const rumSrc = this.ctx.createBufferSource();
+      rumSrc.buffer = this.noiseBuf;
+      rumSrc.loop = true;
+      this.rumbleFilter = this.ctx.createBiquadFilter();
+      this.rumbleFilter.type = 'lowpass';
+      this.rumbleFilter.frequency.value = 210;
+      this.rumbleGain = this.ctx.createGain();
+      this.rumbleGain.gain.value = 0.0001;
+      rumSrc.connect(this.rumbleFilter);
+      this.rumbleFilter.connect(this.rumbleGain);
+      this.rumbleGain.connect(this.master);
+      rumSrc.start();
+    } catch (e) {
+      this.unlocked = false;
+    }
+  }
+
+  update(timeScale, stress, activeTiers, camAlt) {
+    if (!this.ctx || !this.unlocked) return;
+    const now = this.ctx.currentTime;
+    this.timeScale = timeScale;
+    const bt = Math.max(0, Math.min(1, 1 - (timeScale - 0.02) / 0.98));
+
+    // Seamless bullet-time filter & pitch warp
+    const cutoff = 18000 * Math.pow(0.032, bt);
+    this.btFilter.frequency.setTargetAtTime(cutoff, now, 0.08);
+
+    // High-altitude wind
+    const altNorm = Math.max(0, Math.min(1, camAlt / 240));
+    this.windFilter.frequency.setTargetAtTime((240 + altNorm * 380) * (1 - bt * 0.62), now, 0.15);
+    this.windGain.gain.setTargetAtTime(0.11 + altNorm * 0.14, now, 0.15);
+
+    // Seismic stone groaning
+    this.groanOsc.frequency.setTargetAtTime((44 + stress * 28) * (1 - bt * 0.55), now, 0.08);
+    this.groanSub.frequency.setTargetAtTime((26 + stress * 12) * (1 - bt * 0.5), now, 0.08);
+    this.groanGain.gain.setTargetAtTime(stress > 0.02 ? stress * 0.32 : 0.0001, now, 0.06);
+
+    // Cascading masonry crush bed
+    const crush = Math.min(1, activeTiers / 18);
+    this.rumbleFilter.frequency.setTargetAtTime((160 + crush * 280) * (1 - bt * 0.65), now, 0.1);
+    this.rumbleGain.gain.setTargetAtTime(crush > 0.01 ? crush * 0.42 : 0.0001, now, 0.1);
+  }
+
+  // Trigger thunderous masonry shear + snapping cable whiplash
+  triggerShear(strength = 1.0) {
+    if (!this.ctx || !this.unlocked) return;
+    const now = this.ctx.currentTime;
+    const pitchWarp = 0.42 + 0.58 * this.timeScale;
+
+    // Deep sub impact boom
+    const osc = this.ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(92 * pitchWarp, now);
+    osc.frequency.exponentialRampToValueAtTime(22 * pitchWarp, now + 0.9 / Math.max(0.25, pitchWarp));
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.38 * strength, now);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 1.1 / Math.max(0.25, pitchWarp));
+    osc.connect(g);
+    g.connect(this.master);
+    osc.start(now);
+    osc.stop(now + 1.2 / Math.max(0.25, pitchWarp));
+
+    // Snapping bridge cable metallic whiplash
+    const snap = this.ctx.createOscillator();
+    snap.type = 'triangle';
+    snap.frequency.setValueAtTime(1400 * pitchWarp, now);
+    snap.frequency.exponentialRampToValueAtTime(180 * pitchWarp, now + 0.22);
+    const sg = this.ctx.createGain();
+    sg.gain.setValueAtTime(0.12 * strength, now);
+    sg.gain.exponentialRampToValueAtTime(0.0005, now + 0.26);
+    snap.connect(sg);
+    sg.connect(this.master);
+    snap.start(now);
+    snap.stop(now + 0.28);
+  }
+
+  // Massive ocean water-impact roar
+  triggerSplash(strength = 0.8) {
+    if (!this.ctx || !this.unlocked || !this.noiseBuf) return;
+    const now = this.ctx.currentTime;
+    const dur = (1.6 + strength * 1.1) / Math.max(0.25, 0.35 + 0.65 * this.timeScale);
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.playbackRate.value = Math.max(0.22, 0.3 + 0.7 * this.timeScale);
+    const filt = this.ctx.createBiquadFilter();
+    filt.type = 'bandpass';
+    filt.frequency.setValueAtTime(520 * (0.4 + 0.6 * this.timeScale), now);
+    filt.frequency.exponentialRampToValueAtTime(120, now + dur);
+    filt.Q.value = 1.1;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.28 * strength, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    src.connect(filt);
+    filt.connect(g);
+    g.connect(this.master);
+    src.start(now);
+    src.stop(now + dur + 0.05);
+  }
+
+  // Haunting Doppler-shifted cathedral bell toll (inharmonic metallic partials)
+  triggerBell(baseFreq, doppler = 1.0, volume = 0.22) {
+    if (!this.ctx || !this.unlocked) return;
+    const now = this.ctx.currentTime;
+    const warp = Math.max(0.32, 0.38 + 0.62 * this.timeScale) * Math.max(0.7, Math.min(1.35, doppler));
+    const partials = [0.5, 1.0, 1.183, 1.506, 2.0, 2.514];
+    const gains =    [0.5, 1.0, 0.65,  0.42,  0.28, 0.16];
+    const dur = 4.2 / Math.max(0.35, 0.4 + 0.6 * this.timeScale);
+
+    for (let i = 0; i < partials.length; i++) {
+      const osc = this.ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(baseFreq * partials[i] * warp, now);
+      const g = this.ctx.createGain();
+      const peak = volume * gains[i] * 0.28;
+      g.gain.setValueAtTime(0.0005, now);
+      g.gain.linearRampToValueAtTime(peak, now + 0.018);
+      g.gain.exponentialRampToValueAtTime(0.0003, now + dur / (1 + i * 0.32));
+      osc.connect(g);
+      g.connect(this.master);
+      osc.start(now);
+      osc.stop(now + dur + 0.1);
+    }
+  }
+}
+
+
+// Compact 4x4 matrix math (column-major)
+function mat4Persp(fov, aspect, near, far) {
+  const f = 1.0 / Math.tan(fov * 0.5);
+  const nf = 1.0 / (near - far);
+  return new Float32Array([
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, (far + near) * nf, -1,
+    0, 0, (2 * far * near) * nf, 0
+  ]);
+}
+
+function mat4LookAt(eye, target, up) {
+  let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+  let zl = Math.hypot(zx, zy, zz) || 1;
+  zx /= zl; zy /= zl; zz /= zl;
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  let xl = Math.hypot(xx, xy, xz) || 1;
+  xx /= xl; xy /= xl; xz /= xl;
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+  return new Float32Array([
+    xx, yx, zx, 0,
+    xy, yy, zy, 0,
+    xz, yz, zz, 0,
+    -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+    -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+    -(zx * eye[0] + zy * eye[1] + zz * eye[2]),
+    1
+  ]);
+}
+
+function mat4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      o[c * 4 + r] =
+        a[0 * 4 + r] * b[c * 4 + 0] +
+        a[1 * 4 + r] * b[c * 4 + 1] +
+        a[2 * 4 + r] * b[c * 4 + 2] +
+        a[3 * 4 + r] * b[c * 4 + 3];
+    }
+  }
+  return o;
+}
+
+function mat4Invert(m) {
+  const out = new Float32Array(16);
+  const a00 = m[0], a01 = m[1], a02 = m[2], a03 = m[3];
+  const a10 = m[4], a11 = m[5], a12 = m[6], a13 = m[7];
+  const a20 = m[8], a21 = m[9], a22 = m[10], a23 = m[11];
+  const a30 = m[12], a31 = m[13], a32 = m[14], a33 = m[15];
+  const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10;
+  const b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+  const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
+  const b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (!det) return out;
+  det = 1.0 / det;
+  out[0] = (a11 * b11 - a12 * b10 + a13 * b09) * det;
+  out[1] = (a02 * b10 - a01 * b11 - a03 * b09) * det;
+  out[2] = (a31 * b05 - a32 * b04 + a33 * b03) * det;
+  out[3] = (a22 * b04 - a21 * b05 - a23 * b03) * det;
+  out[4] = (a12 * b08 - a10 * b11 - a13 * b07) * det;
+  out[5] = (a00 * b11 - a02 * b08 + a03 * b07) * det;
+  out[6] = (a32 * b02 - a30 * b05 - a33 * b01) * det;
+  out[7] = (a20 * b05 - a22 * b02 + a23 * b01) * det;
+  out[8] = (a10 * b10 - a11 * b08 + a13 * b06) * det;
+  out[9] = (a01 * b08 - a00 * b10 - a03 * b06) * det;
+  out[10] = (a30 * b04 - a31 * b02 + a33 * b00) * det;
+  out[11] = (a21 * b02 - a20 * b04 - a23 * b00) * det;
+  out[12] = (a11 * b07 - a10 * b09 - a12 * b06) * det;
+  out[13] = (a00 * b09 - a01 * b07 + a02 * b06) * det;
+  out[14] = (a31 * b01 - a30 * b03 - a32 * b00) * det;
+  out[15] = (a20 * b03 - a21 * b01 + a22 * b00) * det;
+  return out;
+}
+
+function mat4ModelBell(pos, rot, scale) {
+  const [rx, ry, rz] = rot;
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+  // R = Ry * Rx * Rz * Scale
+  const m00 = (cy * cz + sy * sx * sz) * scale;
+  const m01 = (cx * sz) * scale;
+  const m02 = (-sy * cz + cy * sx * sz) * scale;
+  const m10 = (-cy * sz + sy * sx * cz) * scale;
+  const m11 = (cx * cz) * scale;
+  const m12 = (sy * sz + cy * sx * cz) * scale;
+  const m20 = (sy * cx) * scale;
+  const m21 = (-sx) * scale;
+  const m22 = (cy * cx) * scale;
+  return new Float32Array([
+    m00, m01, m02, 0,
+    m10, m11, m12, 0,
+    m20, m21, m22, 0,
+    pos[0], pos[1], pos[2], 1
+  ]);
+}
+
+function createCubeGeometry() {
+  // 24 verts (4 per face with clean flat normals)
+  const p = [
+    // +Z
+    -0.5,-0.5, 0.5,  0.5,-0.5, 0.5,  0.5, 0.5, 0.5, -0.5, 0.5, 0.5,
+    // -Z
+     0.5,-0.5,-0.5, -0.5,-0.5,-0.5, -0.5, 0.5,-0.5,  0.5, 0.5,-0.5,
+    // +X
+     0.5,-0.5, 0.5,  0.5,-0.5,-0.5,  0.5, 0.5,-0.5,  0.5, 0.5, 0.5,
+    // -X
+    -0.5,-0.5,-0.5, -0.5,-0.5, 0.5, -0.5, 0.5, 0.5, -0.5, 0.5,-0.5,
+    // +Y
+    -0.5, 0.5, 0.5,  0.5, 0.5, 0.5,  0.5, 0.5,-0.5, -0.5, 0.5,-0.5,
+    // -Y
+    -0.5,-0.5,-0.5,  0.5,-0.5,-0.5,  0.5,-0.5, 0.5, -0.5,-0.5, 0.5
+  ];
+  const n = [
+    0,0,1, 0,0,1, 0,0,1, 0,0,1,
+    0,0,-1, 0,0,-1, 0,0,-1, 0,0,-1,
+    1,0,0, 1,0,0, 1,0,0, 1,0,0,
+    -1,0,0, -1,0,0, -1,0,0, -1,0,0,
+    0,1,0, 0,1,0, 0,1,0, 0,1,0,
+    0,-1,0, 0,-1,0, 0,-1,0, 0,-1,0
+  ];
+  const idx = [];
+  for (let f = 0; f < 6; f++) {
+    const b = f * 4;
+    idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  }
+  return {
+    positions: new Float32Array(p),
+    normals: new Float32Array(n),
+    indices: new Uint16Array(idx)
+  };
+}
+
+(function main() {
+  const canvas = document.getElementById('c');
+  const hint = document.getElementById('hint');
+  const fsBtn = document.getElementById('fs');
+
+  const gl = canvas.getContext('webgl2', {
+    antialias: false,
+    alpha: false,
+    depth: true,
+    powerPreference: 'high-performance'
+  });
+  if (!gl) {
+    hint.textContent = 'WebGL2 is required for The Falling of Babel.';
+    return;
+  }
+
+  const tCompileStart = performance.now();
+
+  function compileShader(type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(sh);
+      throw new Error('Shader compile failed: ' + log);
+    }
+    return sh;
+  }
+
+  function linkProgram(vSrc, fSrc, tfVaryings) {
+    const p = gl.createProgram();
+    const vs = compileShader(gl.VERTEX_SHADER, vSrc);
+    const fs = compileShader(gl.FRAGMENT_SHADER, fSrc);
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    if (tfVaryings) {
+      gl.transformFeedbackVaryings(p, tfVaryings, gl.SEPARATE_ATTRIBS);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(p);
+      throw new Error('Program link failed: ' + log);
+    }
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return p;
+  }
+
+  const tfProg = linkProgram(SHADERS.tfVert, SHADERS.tfFrag, ['vPosState', 'vVelTime', 'vRot', 'vAngSeed']);
+  const blockProg = linkProgram(SHADERS.blockVert, SHADERS.blockFrag);
+  const bellProg = linkProgram(SHADERS.bellVert, SHADERS.bellFrag);
+  const birdProg = linkProgram(SHADERS.birdVert, SHADERS.birdFrag);
+  const skyProg = linkProgram(SHADERS.skyVert, SHADERS.skyFrag);
+  const oceanProg = linkProgram(SHADERS.oceanVert, SHADERS.oceanFrag);
+  const dustProg = linkProgram(SHADERS.dustVert, SHADERS.dustFrag);
+  const brightProg = linkProgram(SHADERS.postVert, SHADERS.brightFrag);
+  const blurProg = linkProgram(SHADERS.postVert, SHADERS.blurFrag);
+  const compProg = linkProgram(SHADERS.postVert, SHADERS.compositeFrag);
+
+  const compileMs = +(performance.now() - tCompileStart).toFixed(1);
+
+  // Adaptive instance budget: ~35,000 desktop / ~17,000 mobile
+  const isMobile = (Math.min(window.innerWidth, window.innerHeight) < 600) ||
+                   (navigator.maxTouchPoints > 0 && window.innerWidth < 900);
+  const targetBlocks = isMobile ? 17000 : 35000;
+  const mega = buildMegastructure(targetBlocks);
+  const BLOCK_COUNT = mega.count;
+
+  const graph = new StructuralGraph();
+  const bells = createBells();
+  const audio = new BabelAudio();
+
+  // Structural node texture (24 x 16 RGBA32F, NEAREST — core WebGL2)
+  const nodeTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, nodeTex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, TIERS, 16, 0, gl.RGBA, gl.FLOAT, graph.texData);
+
+  // Create ping-pong Transform Feedback buffers for blocks
+  const initPosState = new Float32Array(BLOCK_COUNT * 4);
+  const initVelTime = new Float32Array(BLOCK_COUNT * 4);
+  const initRot = new Float32Array(mega.homeRot);
+  const initAngSeed = new Float32Array(BLOCK_COUNT * 4);
+  for (let i = 0; i < BLOCK_COUNT; i++) {
+    initPosState[i * 4] = mega.homePos[i * 4];
+    initPosState[i * 4 + 1] = mega.homePos[i * 4 + 1];
+    initPosState[i * 4 + 2] = mega.homePos[i * 4 + 2];
+    initPosState[i * 4 + 3] = 0.0;
+    initAngSeed[i * 4 + 3] = mega.seeds[i];
+  }
+
+  function makeBuf(data, usage) {
+    const b = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, b);
+    gl.bufferData(gl.ARRAY_BUFFER, data, usage || gl.STATIC_DRAW);
+    return b;
+  }
+
+  const staticHomePosBuf = makeBuf(mega.homePos);
+  const staticScaleTypeBuf = makeBuf(mega.scaleType);
+  const staticHomeRotBuf = makeBuf(mega.homeRot);
+
+  const dynBufs = [0, 1].map(() => ({
+    posState: makeBuf(initPosState, gl.DYNAMIC_COPY),
+    velTime: makeBuf(initVelTime, gl.DYNAMIC_COPY),
+    rot: makeBuf(initRot, gl.DYNAMIC_COPY),
+    angSeed: makeBuf(initAngSeed, gl.DYNAMIC_COPY)
+  }));
+
+  // Transform Feedback VAOs + TF objects
+  const tfVaos = [0, 1].map((idx) => {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    const d = dynBufs[idx];
+    const bindVec4 = (loc, buf) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+    };
+    bindVec4(0, d.posState);
+    bindVec4(1, d.velTime);
+    bindVec4(2, d.rot);
+    bindVec4(3, d.angSeed);
+    bindVec4(4, staticHomePosBuf);
+    bindVec4(5, staticScaleTypeBuf);
+    bindVec4(6, staticHomeRotBuf);
+    gl.bindVertexArray(null);
+    return vao;
+  });
+
+  const tfObjs = [0, 1].map((idx) => {
+    const tf = gl.createTransformFeedback();
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tf);
+    const d = dynBufs[idx];
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, d.posState);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 1, d.velTime);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 2, d.rot);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 3, d.angSeed);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+    return tf;
+  });
+
+  // Cube geometry + Instanced Block Render VAOs (one per ping-pong state)
+  const cube = createCubeGeometry();
+  const cubePosBuf = makeBuf(cube.positions);
+  const cubeNormBuf = makeBuf(cube.normals);
+  const cubeIdxBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIdxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cube.indices, gl.STATIC_DRAW);
+
+  const blockVaos = [0, 1].map((idx) => {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cubePosBuf);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cubeNormBuf);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+    const d = dynBufs[idx];
+    const bindInst = (loc, buf) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribDivisor(loc, 1);
+    };
+    bindInst(2, d.posState);
+    bindInst(3, d.velTime);
+    bindInst(4, d.rot);
+    bindInst(5, d.angSeed);
+    bindInst(6, staticScaleTypeBuf);
+
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cubeIdxBuf);
+    gl.bindVertexArray(null);
+    return vao;
+  });
+
+  // Bell geometry VAO
+  const bellMesh = buildBellMesh();
+  const bellVao = gl.createVertexArray();
+  gl.bindVertexArray(bellVao);
+  const bellPosBuf = makeBuf(bellMesh.positions);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  const bellNormBuf = makeBuf(bellMesh.normals);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+  const bellIdxBuf = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, bellIdxBuf);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, bellMesh.indices, gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+
+  // Bird flocks VAO (1,100 instanced birds)
+  const BIRD_COUNT = isMobile ? 650 : 1100;
+  const wingVerts = new Float32Array([
+    0, 0, 0.55,  -1.0, 0.12, -0.25,  0, 0, -0.35,
+    0, 0, 0.55,   0, 0, -0.35,       1.0, 0.12, -0.25
+  ]);
+  const birdA = new Float32Array(BIRD_COUNT * 4);
+  const birdB = new Float32Array(BIRD_COUNT * 4);
+  const birdRand = mulberry32(99123);
+  for (let i = 0; i < BIRD_COUNT; i++) {
+    const band = i % 3;
+    const rad = (band === 0 ? 52 : band === 1 ? 76 : 98) + birdRand() * 34;
+    const h = (band === 0 ? 55 : band === 1 ? 135 : 210) + (birdRand() - 0.5) * 48;
+    const phase = birdRand() * Math.PI * 2;
+    const speed = (0.12 + birdRand() * 0.14) * (band === 1 ? -1 : 1);
+    birdA.set([rad, h, phase, speed], i * 4);
+    birdB.set([birdRand(), 0.75 + birdRand() * 0.75, 0.4 + birdRand() * 0.9, (birdRand() - 0.3) * 1.4], i * 4);
+  }
+  const birdVao = gl.createVertexArray();
+  gl.bindVertexArray(birdVao);
+  makeBuf(wingVerts);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  makeBuf(birdA);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(1, 1);
+  makeBuf(birdB);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(2, 1);
+  gl.bindVertexArray(null);
+
+  // Ocean grid VAO
+  const oceanVao = gl.createVertexArray();
+  gl.bindVertexArray(oceanVao);
+  makeBuf(new Float32Array([-1,-1, 1,-1, -1,1, 1,-1, 1,1, -1,1]));
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindVertexArray(null);
+
+  // Volumetric Dust-Avalanche Plumes + Ocean Spray + Lens Debris Streaks (900 instanced billboards)
+  const MAX_DUST = isMobile ? 520 : 900;
+  const dustPosData = new Float32Array(MAX_DUST * 4);
+  const dustMetaData = new Float32Array(MAX_DUST * 4);
+  const dustVel = new Float32Array(MAX_DUST * 3);
+  const dustLife = new Float32Array(MAX_DUST * 2); // age, maxAge
+  let dustCursor = 0;
+
+  function spawnDust(x, y, z, vx, vy, vz, size, maxAge, kind) {
+    const i = dustCursor;
+    dustCursor = (dustCursor + 1) % MAX_DUST;
+    dustPosData[i * 4] = x;
+    dustPosData[i * 4 + 1] = y;
+    dustPosData[i * 4 + 2] = z;
+    dustPosData[i * 4 + 3] = size;
+    dustMetaData[i * 4] = 0.01;
+    dustMetaData[i * 4 + 1] = 0;
+    dustMetaData[i * 4 + 2] = Math.random();
+    dustMetaData[i * 4 + 3] = kind;
+    dustVel[i * 3] = vx;
+    dustVel[i * 3 + 1] = vy;
+    dustVel[i * 3 + 2] = vz;
+    dustLife[i * 2] = 0.001;
+    dustLife[i * 2 + 1] = maxAge;
+  }
+
+  const dustVao = gl.createVertexArray();
+  gl.bindVertexArray(dustVao);
+  makeBuf(new Float32Array([-0.5,-0.5, 0.5,-0.5, -0.5,0.5, 0.5,-0.5, 0.5,0.5, -0.5,0.5]));
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const dustPosBuf = makeBuf(dustPosData, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(1, 1);
+  const dustMetaBuf = makeBuf(dustMetaData, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 0, 0);
+  gl.vertexAttribDivisor(2, 1);
+  gl.bindVertexArray(null);
+
+  const emptyVao = gl.createVertexArray();
+
+  // Dynamic ocean splash rings (16 active + delayed queue)
+  const MAX_SPLASH = 16;
+  const splashes = new Float32Array(MAX_SPLASH * 4); // x, z, age, strength
+  let splashIdx = 0;
+  const pendingSplashes = [];
+
+  function triggerSplashNow(x, z, strength) {
+    const i = splashIdx;
+    splashIdx = (splashIdx + 1) % MAX_SPLASH;
+    splashes[i * 4] = x;
+    splashes[i * 4 + 1] = z;
+    splashes[i * 4 + 2] = 0.01;
+    splashes[i * 4 + 3] = strength;
+    audio.triggerSplash(strength);
+    // Spawn towering ocean spray plume puffs
+    for (let k = 0; k < 5; k++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = Math.random() * 8;
+      spawnDust(
+        x + Math.cos(a) * r, 2 + Math.random() * 6, z + Math.sin(a) * r,
+        Math.cos(a) * (4 + Math.random() * 6), 12 + Math.random() * 14 * strength, Math.sin(a) * (4 + Math.random() * 6),
+        16 + Math.random() * 14, 3.2 + Math.random() * 2.0, 1.0
+      );
+    }
+  }
+
+  // HDR Offscreen FBO + Separable Bloom FBOs
+  const hasFloatFBO = !!gl.getExtension('EXT_color_buffer_float');
+  const hdrInternal = hasFloatFBO ? gl.RGBA16F : gl.RGBA8;
+  const hdrType = hasFloatFBO ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+  const hdrFormatName = hasFloatFBO ? 'RGBA16F' : 'RGBA8';
+
+  let sceneFbo, sceneTex, sceneDepth;
+  let bloomFboA, bloomTexA, bloomFboB, bloomTexB;
+  let fboW = 0, fboH = 0, bloomW = 0, bloomH = 0;
+
+  function makeColorTex(w, h) {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, hdrInternal, w, h, 0, gl.RGBA, hdrType, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  }
+
+  function resizeFBOs(w, h) {
+    if (w === fboW && h === fboH) return;
+    fboW = Math.max(2, w);
+    fboH = Math.max(2, h);
+    bloomW = Math.max(2, fboW >> 1);
+    bloomH = Math.max(2, fboH >> 1);
+
+    [sceneFbo, bloomFboA, bloomFboB].forEach(f => f && gl.deleteFramebuffer(f));
+    [sceneTex, bloomTexA, bloomTexB].forEach(t => t && gl.deleteTexture(t));
+    if (sceneDepth) gl.deleteRenderbuffer(sceneDepth);
+
+    sceneFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+    sceneTex = makeColorTex(fboW, fboH);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sceneTex, 0);
+    sceneDepth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, sceneDepth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, fboW, fboH);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, sceneDepth);
+
+    bloomFboA = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboA);
+    bloomTexA = makeColorTex(bloomW, bloomH);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, bloomTexA, 0);
+
+    bloomFboB = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboB);
+    bloomTexB = makeColorTex(bloomW, bloomH);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, bloomTexB, 0);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  // Adaptive resolution scaling
+  let resScale = isMobile ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.35);
+  let smoothFrameMs = 16.6;
+
+  function applyCanvasSize() {
+    const cssW = window.innerWidth || 1280;
+    const cssH = window.innerHeight || 720;
+    const w = Math.max(320, Math.round(cssW * resScale));
+    const h = Math.max(200, Math.round(cssH * resScale));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      resizeFBOs(w, h);
+    }
+  }
+  applyCanvasSize();
+  window.addEventListener('resize', applyCanvasSize);
+
+  // Camera & Interaction State
+  let camYaw = 0.55;
+  let camPitch = 0.22;
+  let camDist = 235;
+  let camTargetY = 105;
+  let camOverride = null; // { pos, target } when driven by __babel.setCamera
+
+  let simTime = 0;
+  let realTime = 0;
+  let timeScale = 1.0;
+  let bulletTimeTarget = 0.0;
+  let bulletTimeSmooth = 0.0;
+  let shockAmt = 0.0;
+  let startleAmt = 0.0;
+  let ping = 0;
+  let needGpuReset = false;
+  let paused = false;
+
+  // Seismic tension hold state
+  let pointerDown = false;
+  let pointerDownTime = 0;
+  let pointerStart = [0, 0];
+  let pointerLast = [0, 0];
+  let pointerMoved = 0;
+  let chargingShear = false;
+  let chargeTier = 5;
+  let chargeSector = 0;
+  let chargeAmount = 0;
+  let hintHidden = false;
+  const keys = new Set();
+
+  const sunDir = [0.76, 0.18, -0.62];
+  const sunLen = Math.hypot(...sunDir);
+  sunDir[0] /= sunLen; sunDir[1] /= sunLen; sunDir[2] /= sunLen;
+
+  function hideHint() {
+    if (!hintHidden) {
+      hintHidden = true;
+      hint.classList.add('fade');
+    }
+  }
+  setTimeout(hideHint, 5500);
+
+  function getCamPosAndTarget() {
+    if (camOverride) return camOverride;
+    const x = Math.cos(camYaw) * Math.cos(camPitch) * camDist;
+    const y = Math.max(8, camTargetY + Math.sin(camPitch) * camDist);
+    const z = Math.sin(camYaw) * Math.cos(camPitch) * camDist;
+    return { pos: [x, y, z], target: [0, camTargetY, 0] };
+  }
+
+  // Raycast screen UV against the tower's bounding cylinder to find exact targeted tier & sector
+  function raycastTower(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / rect.height) * 2;
+    const { pos, target } = getCamPosAndTarget();
+    const view = mat4LookAt(pos, target, [0, 1, 0]);
+    const proj = mat4Persp(Math.PI / 3.1, canvas.width / canvas.height, 1.0, 2600.0);
+    const invVP = mat4Invert(mat4Mul(proj, view));
+
+    const p0 = [
+      invVP[0]*nx + invVP[4]*ny - invVP[8] + invVP[12],
+      invVP[1]*nx + invVP[5]*ny - invVP[9] + invVP[13],
+      invVP[2]*nx + invVP[6]*ny - invVP[10] + invVP[14],
+      invVP[3]*nx + invVP[7]*ny - invVP[11] + invVP[15]
+    ];
+    const p1 = [
+      invVP[0]*nx + invVP[4]*ny + invVP[8] + invVP[12],
+      invVP[1]*nx + invVP[5]*ny + invVP[9] + invVP[13],
+      invVP[2]*nx + invVP[6]*ny + invVP[10] + invVP[14],
+      invVP[3]*nx + invVP[7]*ny + invVP[11] + invVP[15]
+    ];
+    const ro = [p0[0]/p0[3], p0[1]/p0[3], p0[2]/p0[3]];
+    let rd = [p1[0]/p1[3] - ro[0], p1[1]/p1[3] - ro[1], p1[2]/p1[3] - ro[2]];
+    const rl = Math.hypot(...rd) || 1;
+    rd = [rd[0]/rl, rd[1]/rl, rd[2]/rl];
+
+    // March along ray to intersect tapered tower cylinder
+    for (let t = 5; t < 600; t += 2.5) {
+      const px = ro[0] + rd[0] * t;
+      const py = ro[1] + rd[1] * t;
+      const pz = ro[2] + rd[2] * t;
+      if (py < 4 || py > TIERS * TIER_H) continue;
+      const hNorm = py / (TIERS * TIER_H);
+      const rad = (32.0 * Math.pow(1.0 - hNorm * 0.72, 1.15) + 18.0 * (1.0 - hNorm * 0.6));
+      if (px * px + pz * pz <= rad * rad) {
+        const tier = Math.max(1, Math.min(TIERS - 3, Math.floor(py / TIER_H)));
+        const ang = (Math.atan2(pz, px) + Math.PI * 2) % (Math.PI * 2);
+        const sector = Math.floor((ang / (Math.PI * 2)) * SECTORS) % SECTORS;
+        return { tier, sector, pos: [px, py, pz] };
+      }
+    }
+    return null;
+  }
+
+  // Pointer / Touch / Keyboard Controls
+  canvas.addEventListener('pointerdown', (e) => {
+    audio.unlock();
+    hideHint();
+    camOverride = null;
+    pointerDown = true;
+    pointerDownTime = realTime;
+    pointerStart = [e.clientX, e.clientY];
+    pointerLast = [e.clientX, e.clientY];
+    pointerMoved = 0;
+    canvas.setPointerCapture(e.pointerId);
+
+    // If settled after collapse, tap rebuilds immediately!
+    if (graph.collapsing && graph.settledAge > 5.0 && graph.reconstruct <= 0.0) {
+      graph.reconstruct = 0.01;
+      return;
+    }
+
+    if (!graph.collapsing) {
+      const hit = raycastTower(e.clientX, e.clientY);
+      if (hit) {
+        chargingShear = true;
+        chargeTier = hit.tier;
+        chargeSector = hit.sector;
+        graph.shearPos = hit.pos;
+      }
+    } else {
+      // Mid-collapse hold -> drop into 1/50th ultra-slow-motion bullet-time!
+      bulletTimeTarget = 1.0;
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pointerDown) return;
+    const dx = e.clientX - pointerLast[0];
+    const dy = e.clientY - pointerLast[1];
+    pointerLast = [e.clientX, e.clientY];
+    pointerMoved += Math.hypot(dx, dy);
+
+    camYaw -= dx * 0.0055;
+    camPitch = Math.max(-0.22, Math.min(0.82, camPitch + dy * 0.0045));
+
+    // If user drags significantly while intact, cancel shear charge so orbiting feels effortless
+    if (chargingShear && pointerMoved > 26) {
+      chargingShear = false;
+      chargeAmount = 0;
+    }
+  });
+
+  function endPointer() {
+    pointerDown = false;
+    chargingShear = false;
+    bulletTimeTarget = 0.0;
+  }
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    camOverride = null;
+    camDist = Math.max(26, Math.min(440, camDist * (1 + e.deltaY * 0.0009)));
+  }, { passive: false });
+
+  window.addEventListener('keydown', (e) => {
+    audio.unlock();
+    hideHint();
+    keys.add(e.code);
+    if (e.code === 'Space' && graph.collapsing) {
+      e.preventDefault();
+      bulletTimeTarget = 1.0;
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    keys.delete(e.code);
+    if (e.code === 'Space') bulletTimeTarget = 0.0;
+  });
+
+  fsBtn.addEventListener('click', () => {
+    audio.unlock();
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen && document.documentElement.requestFullscreen();
+    } else {
+      document.exitFullscreen && document.exitFullscreen();
+    }
+  });
+
+  function onNodeShear(node) {
+    shockAmt = Math.min(1.0, shockAmt + 0.35);
+    audio.triggerShear(0.65 + (node.tier / TIERS) * 0.45);
+    const hNorm = node.tier / (TIERS - 1);
+    const rad = 32.0 * Math.pow(1.0 - hNorm * 0.72, 1.15) + 10.0;
+    const ang = (node.sector / SECTORS) * Math.PI * 2 + node.tier * 0.24 * 0.22;
+    const cx = Math.cos(ang) * rad;
+    const cy = node.tier * TIER_H + 4.0;
+    const cz = Math.sin(ang) * rad;
+    // Billowing golden-lit volumetric dust avalanche puffs
+    for (let k = 0; k < 4; k++) {
+      const a = ang + (Math.random() - 0.5) * 0.85;
+      const spd = 7 + Math.random() * 14;
+      spawnDust(
+        cx + (Math.random() - 0.5) * 14,
+        cy + (Math.random() - 0.5) * 8,
+        cz + (Math.random() - 0.5) * 14,
+        Math.cos(a) * spd, -2.5 + Math.random() * 6, Math.sin(a) * spd,
+        14 + Math.random() * 16, 5.5 + Math.random() * 3.5, 0.0
+      );
+    }
+  }
+
+  function stepSimulation(realDt) {
+    realDt = Math.min(realDt, 0.05);
+    realTime += realDt;
+
+    // Keyboard camera flight
+    if (keys.size > 0) {
+      camOverride = null;
+      if (keys.has('ArrowLeft') || keys.has('KeyA')) camYaw -= 1.1 * realDt;
+      if (keys.has('ArrowRight') || keys.has('KeyD')) camYaw += 1.1 * realDt;
+      if (keys.has('ArrowUp') || keys.has('KeyW')) camDist = Math.max(24, camDist - 95 * realDt);
+      if (keys.has('ArrowDown') || keys.has('KeyS')) camDist = Math.min(440, camDist + 95 * realDt);
+      if (keys.has('KeyQ')) camTargetY = Math.max(15, camTargetY - 65 * realDt);
+      if (keys.has('KeyE')) camTargetY = Math.min(230, camTargetY + 65 * realDt);
+    } else if (!pointerDown && !camOverride) {
+      // Gentle cinematic idle drift
+      camYaw += 0.032 * realDt;
+    }
+
+    // Smooth 1/50th bullet-time ramp (0.02x)
+    bulletTimeSmooth += (bulletTimeTarget - bulletTimeSmooth) * Math.min(1, realDt * 7.5);
+    timeScale = 1.0 - bulletTimeSmooth * 0.98;
+    const simDt = realDt * timeScale;
+    simTime += simDt;
+    shockAmt = Math.max(0, shockAmt - realDt * 1.6);
+
+    // Seismic tension charging when holding intact tower
+    if (chargingShear && !graph.collapsing) {
+      chargeAmount = Math.min(1.0, chargeAmount + realDt * 0.92);
+      // Light up targeted tier & adjacent sectors with glowing seismic cracks
+      for (let s = 0; s < SECTORS; s++) {
+        const d = Math.min(Math.abs(s - chargeSector), SECTORS - Math.abs(s - chargeSector));
+        const n = graph.nodes[chargeTier * SECTORS + s];
+        n.status = Math.max(n.status, chargeAmount * Math.max(0.15, 1.0 - d * 0.25));
+      }
+      graph.syncTexture();
+      if (chargeAmount >= 1.0) {
+        chargingShear = false;
+        graph.triggerShear(chargeTier, chargeSector, graph.shearPos);
+        shockAmt = 0.9;
+      }
+    } else if (!graph.collapsing && chargeAmount > 0) {
+      chargeAmount = Math.max(0, chargeAmount - realDt * 1.5);
+      for (let i = 0; i < graph.nodes.length; i++) {
+        if (graph.nodes[i].status < 1.0) graph.nodes[i].status = Math.max(0, graph.nodes[i].status - realDt * 1.8);
+      }
+      graph.syncTexture();
+    }
+
+    // Step structural support-graph cascade
+    graph.step(simDt, onNodeShear, (sx, sz, delay, strength) => {
+      pendingSplashes.push({ x: sx, z: sz, timer: delay, strength });
+    });
+
+    // Bird flock startle scatter
+    if (graph.collapsing) {
+      startleAmt = Math.min(1.6, startleAmt + simDt * 0.32);
+    } else {
+      startleAmt = Math.max(0, startleAmt - realDt * 0.4);
+    }
+
+    // Smooth zero-chrome architectural reconstruction cycle after settling
+    if (graph.collapsing && graph.settledAge > 16.0 && graph.reconstruct <= 0) {
+      graph.reconstruct = 0.01;
+    }
+    if (graph.reconstruct > 0) {
+      graph.reconstruct += realDt * 0.16;
+      if (graph.reconstruct >= 1.05) {
+        resetAll();
+      }
+    }
+
+    // Update pending & active ocean splashes
+    for (let i = pendingSplashes.length - 1; i >= 0; i--) {
+      pendingSplashes[i].timer -= simDt;
+      if (pendingSplashes[i].timer <= 0) {
+        const sp = pendingSplashes[i];
+        pendingSplashes.splice(i, 1);
+        triggerSplashNow(sp.x, sp.z, sp.strength);
+      }
+    }
+    for (let i = 0; i < MAX_SPLASH; i++) {
+      if (splashes[i * 4 + 3] > 0.01) {
+        splashes[i * 4 + 2] += simDt;
+        if (splashes[i * 4 + 2] > 7.5) splashes[i * 4 + 3] = 0;
+      }
+    }
+
+    // Update 12 colossal swinging golden bells
+    const { pos: camPos } = getCamPosAndTarget();
+    for (let i = 0; i < bells.length; i++) {
+      const b = bells[i];
+      b.tollGlow = Math.max(0, b.tollGlow - realDt * 1.4);
+      const node = graph.nodes[b.tier * SECTORS + b.sector];
+      if (!b.detached) {
+        if (node.status >= 1.0) {
+          b.detached = true;
+          const ang = (b.sector / SECTORS) * Math.PI * 2;
+          b.vel = [Math.cos(ang) * 9.5, -3.5, Math.sin(ang) * 9.5];
+          b.angVel = [(Math.random() - 0.5) * 2.2, (Math.random() - 0.5) * 1.5, (Math.random() - 0.5) * 2.2];
+          b.tollGlow = 1.0;
+          audio.triggerBell(b.freq, 1.04, 0.34);
+        } else {
+          // Swing gently in wind, wildly as belfry leans
+          const drive = Math.sin(simTime * 1.6 + b.id) * 0.08 + node.leanVel * 2.2;
+          b.swingVel += (-b.swing * 5.2 + drive - b.swingVel * 0.45) * simDt;
+          b.swing += b.swingVel * simDt;
+          // Apply tier lean to hanging bell
+          const ca = Math.cos(node.leanAngle), sa = Math.sin(node.leanAngle);
+          const relY = b.homePos[1] - node.pivotY;
+          b.pos[0] = b.homePos[0] + node.leanAxisZ * relY * sa;
+          b.pos[1] = node.pivotY + relY * ca - node.dropY;
+          b.pos[2] = b.homePos[2] - node.leanAxisX * relY * sa;
+          b.rot[0] = b.swing + node.leanAngle * 0.6;
+          if (Math.abs(b.swing) > 0.32 && b.tollTimer <= 0) {
+            b.tollTimer = 1.8;
+            b.tollGlow = 0.8;
+            audio.triggerBell(b.freq, 1.0, 0.2);
+          }
+          b.tollTimer -= simDt;
+        }
+      } else {
+        // Free-falling golden bell with Doppler tolling!
+        b.vel[1] -= 18.5 * simDt;
+        b.pos[0] += b.vel[0] * simDt;
+        b.pos[1] += b.vel[1] * simDt;
+        b.pos[2] += b.vel[2] * simDt;
+        b.rot[0] += b.angVel[0] * simDt;
+        b.rot[1] += b.angVel[1] * simDt;
+        b.rot[2] += b.angVel[2] * simDt;
+        b.tollTimer -= simDt;
+        if (b.pos[1] > 4 && b.tollTimer <= 0) {
+          b.tollTimer = 1.45 + Math.random() * 0.6;
+          b.tollGlow = 1.0;
+          // Radial Doppler shift relative to camera
+          const dx = b.pos[0] - camPos[0], dy = b.pos[1] - camPos[1], dz = b.pos[2] - camPos[2];
+          const dist = Math.hypot(dx, dy, dz) || 1;
+          const vRad = (b.vel[0] * dx + b.vel[1] * dy + b.vel[2] * dz) / dist;
+          const doppler = 1.0 / (1.0 + vRad / 180.0);
+          audio.triggerBell(b.freq, doppler, Math.max(0.08, 0.38 / (1 + dist * 0.004)));
+        }
+        if (b.pos[1] <= 0 && !b.splashed) {
+          b.splashed = true;
+          triggerSplashNow(b.pos[0], b.pos[2], 1.35);
+        }
+      }
+    }
+
+    // Update volumetric dust plumes & spray puffs + subtle camera lens debris streaks
+    if (graph.collapsing && graph.activeFallingTiers > 0 && Math.random() < 0.35 * timeScale + 0.08) {
+      const a = Math.random() * Math.PI * 2;
+      spawnDust(
+        camPos[0] + (Math.random() - 0.5) * 40,
+        camPos[1] + (Math.random() - 0.5) * 24,
+        camPos[2] + (Math.random() - 0.5) * 40,
+        Math.cos(a) * 14, -8 - Math.random() * 12, Math.sin(a) * 14,
+        1.6 + Math.random() * 2.2, 1.4 + Math.random() * 1.2, 2.0
+      );
+    }
+
+    for (let i = 0; i < MAX_DUST; i++) {
+      const age = dustLife[i * 2];
+      const maxA = dustLife[i * 2 + 1];
+      if (age <= 0 || age >= maxA) {
+        dustMetaData[i * 4] = 0;
+        continue;
+      }
+      const nextAge = age + simDt;
+      dustLife[i * 2] = nextAge;
+      const t = nextAge / maxA;
+      const kind = dustMetaData[i * 4 + 3];
+      dustPosData[i * 4] += dustVel[i * 3] * simDt;
+      dustPosData[i * 4 + 1] += dustVel[i * 3 + 1] * simDt;
+      dustPosData[i * 4 + 2] += dustVel[i * 3 + 2] * simDt;
+      if (kind < 0.5) {
+        // Dust cloud billows outward and slows
+        dustVel[i * 3] *= Math.exp(-0.22 * simDt);
+        dustVel[i * 3 + 1] = Math.max(-6, dustVel[i * 3 + 1] - 1.2 * simDt);
+        dustVel[i * 3 + 2] *= Math.exp(-0.22 * simDt);
+        dustPosData[i * 4 + 3] += 3.8 * simDt;
+        dustMetaData[i * 4] = Math.sin(t * Math.PI) * 0.24;
+      } else if (kind < 1.5) {
+        // Ocean spray falls back to sea
+        dustVel[i * 3 + 1] -= 11.0 * simDt;
+        dustPosData[i * 4 + 3] += 4.5 * simDt;
+        dustMetaData[i * 4] = Math.sin(t * Math.PI) * 0.34;
+      } else {
+        dustMetaData[i * 4] = Math.sin(t * Math.PI) * 0.65;
+      }
+      dustMetaData[i * 4 + 1] = t;
+    }
+
+    // Upload structural node texture & run GPU Transform Feedback physics pass
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, nodeTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TIERS, 16, gl.RGBA, gl.FLOAT, graph.texData);
+
+    const src = ping;
+    const dst = 1 - ping;
+
+    gl.useProgram(tfProg);
+    gl.uniform1i(gl.getUniformLocation(tfProg, 'uNodeTex'), 0);
+    gl.uniform1f(gl.getUniformLocation(tfProg, 'uDt'), simDt);
+    gl.uniform1f(gl.getUniformLocation(tfProg, 'uTime'), simTime);
+    gl.uniform1f(gl.getUniformLocation(tfProg, 'uReset'), needGpuReset ? 1.0 : 0.0);
+    gl.uniform1f(gl.getUniformLocation(tfProg, 'uReconstruct'), graph.reconstruct);
+    gl.uniform3fv(gl.getUniformLocation(tfProg, 'uShearPos'), graph.shearPos);
+    needGpuReset = false;
+
+    gl.enable(gl.RASTERIZER_DISCARD);
+    gl.bindVertexArray(tfVaos[src]);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, tfObjs[dst]);
+    gl.beginTransformFeedback(gl.POINTS);
+    gl.drawArrays(gl.POINTS, 0, BLOCK_COUNT);
+    gl.endTransformFeedback();
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+    gl.bindVertexArray(null);
+    gl.disable(gl.RASTERIZER_DISCARD);
+
+    ping = dst;
+
+    audio.update(timeScale, chargeAmount, graph.activeFallingTiers, camPos[1]);
+  }
+
+  function renderFrame() {
+    applyCanvasSize();
+    const { pos: camPos, target: camTarget } = getCamPosAndTarget();
+    const view = mat4LookAt(camPos, camTarget, [0, 1, 0]);
+    const proj = mat4Persp(Math.PI / 3.1, fboW / fboH, 1.0, 2600.0);
+    const viewProj = mat4Mul(proj, view);
+    const invViewProj = mat4Invert(viewProj);
+
+    const camRight = [view[0], view[4], view[8]];
+    const camUp = [view[1], view[5], view[9]];
+
+    // Compute sun screen position for radial god-ray post-pass
+    const sunFar = [camPos[0] + sunDir[0] * 1000, camPos[1] + sunDir[1] * 1000, camPos[2] + sunDir[2] * 1000];
+    const scx = viewProj[0]*sunFar[0] + viewProj[4]*sunFar[1] + viewProj[8]*sunFar[2] + viewProj[12];
+    const scy = viewProj[1]*sunFar[0] + viewProj[5]*sunFar[1] + viewProj[9]*sunFar[2] + viewProj[13];
+    const scw = viewProj[3]*sunFar[0] + viewProj[7]*sunFar[1] + viewProj[11]*sunFar[2] + viewProj[15];
+    const sunScreen = [0.5 + 0.5 * (scx / (scw || 1)), 0.5 + 0.5 * (scy / (scw || 1))];
+    const sunVis = scw > 0 ? Math.max(0, Math.min(1, 1.4 - Math.hypot(sunScreen[0] - 0.5, sunScreen[1] - 0.5))) : 0;
+
+    // PASS 1: HDR Offscreen Scene FBO
+    gl.bindFramebuffer(gl.FRAMEBUFFER, sceneFbo);
+    gl.viewport(0, 0, fboW, fboH);
+    gl.clearColor(0.05, 0.06, 0.09, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // 1a. Golden-hour sky & volumetric crepuscular god-rays
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(skyProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(skyProg, 'uInvViewProj'), false, invViewProj);
+    gl.uniform3fv(gl.getUniformLocation(skyProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(skyProg, 'uSunDir'), sunDir);
+    gl.uniform1f(gl.getUniformLocation(skyProg, 'uTime'), simTime);
+    gl.uniform1f(gl.getUniformLocation(skyProg, 'uCollapseDust'), Math.min(1, graph.totalShearedNodes / 120));
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // 1b. Reflective misty ocean with dynamic splash rings
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.useProgram(oceanProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(oceanProg, 'uViewProj'), false, viewProj);
+    gl.uniform3fv(gl.getUniformLocation(oceanProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(oceanProg, 'uSunDir'), sunDir);
+    gl.uniform1f(gl.getUniformLocation(oceanProg, 'uTime'), simTime);
+    gl.uniform4fv(gl.getUniformLocation(oceanProg, 'uSplashes'), splashes);
+    gl.uniform1f(gl.getUniformLocation(oceanProg, 'uTowerHeight'), graph.intactTopHeight);
+    gl.bindVertexArray(oceanVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    // 1c. GPU-Instanced Megastructure Stone Blocks (17k–35k blocks)
+    gl.enable(gl.CULL_FACE);
+    gl.useProgram(blockProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(blockProg, 'uViewProj'), false, viewProj);
+    gl.uniform3fv(gl.getUniformLocation(blockProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(blockProg, 'uSunDir'), sunDir);
+    gl.uniform1f(gl.getUniformLocation(blockProg, 'uTime'), simTime);
+    gl.uniform3fv(gl.getUniformLocation(blockProg, 'uShearPos'), graph.shearPos);
+    gl.uniform1f(gl.getUniformLocation(blockProg, 'uShearGlow'), Math.max(chargeAmount, shockAmt * 0.85));
+    gl.bindVertexArray(blockVaos[ping]);
+    gl.drawElementsInstanced(gl.TRIANGLES, cube.indices.length, gl.UNSIGNED_SHORT, 0, BLOCK_COUNT);
+
+    // 1d. 12 Colossal Swinging Golden Cathedral Bells
+    gl.disable(gl.CULL_FACE);
+    gl.useProgram(bellProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(bellProg, 'uViewProj'), false, viewProj);
+    gl.uniform3fv(gl.getUniformLocation(bellProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(bellProg, 'uSunDir'), sunDir);
+    gl.bindVertexArray(bellVao);
+    const bellModelLoc = gl.getUniformLocation(bellProg, 'uModel');
+    const bellGlowLoc = gl.getUniformLocation(bellProg, 'uTollGlow');
+    for (let i = 0; i < bells.length; i++) {
+      const b = bells[i];
+      if (b.pos[1] < -12) continue;
+      gl.uniformMatrix4fv(bellModelLoc, false, mat4ModelBell(b.pos, b.rot, b.scale));
+      gl.uniform1f(bellGlowLoc, b.tollGlow);
+      gl.drawElements(gl.TRIANGLES, bellMesh.indices.length, gl.UNSIGNED_SHORT, 0);
+    }
+
+    // 1e. Instanced Circling & Scattering Bird Flocks
+    gl.useProgram(birdProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(birdProg, 'uViewProj'), false, viewProj);
+    gl.uniform3fv(gl.getUniformLocation(birdProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(birdProg, 'uSunDir'), sunDir);
+    gl.uniform1f(gl.getUniformLocation(birdProg, 'uTime'), simTime);
+    gl.uniform1f(gl.getUniformLocation(birdProg, 'uStartle'), startleAmt);
+    gl.bindVertexArray(birdVao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, BIRD_COUNT);
+
+    // PASS 2: Volumetric Dust-Avalanche Plumes + Ocean Spray + Lens Debris Streaks
+    gl.bindBuffer(gl.ARRAY_BUFFER, dustPosBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, dustPosData);
+    gl.bindBuffer(gl.ARRAY_BUFFER, dustMetaBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, dustMetaData);
+
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.depthMask(false);
+    gl.useProgram(dustProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(dustProg, 'uViewProj'), false, viewProj);
+    gl.uniform3fv(gl.getUniformLocation(dustProg, 'uCamPos'), camPos);
+    gl.uniform3fv(gl.getUniformLocation(dustProg, 'uCamRight'), camRight);
+    gl.uniform3fv(gl.getUniformLocation(dustProg, 'uCamUp'), camUp);
+    gl.uniform3fv(gl.getUniformLocation(dustProg, 'uSunDir'), sunDir);
+    gl.uniform1f(gl.getUniformLocation(dustProg, 'uTime'), simTime);
+    gl.bindVertexArray(dustVao);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, MAX_DUST);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+
+    // PASS 3: Bright-pass -> Half-res Bloom FBO A
+    gl.disable(gl.DEPTH_TEST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboA);
+    gl.viewport(0, 0, bloomW, bloomH);
+    gl.useProgram(brightProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+    gl.uniform1i(gl.getUniformLocation(brightProg, 'uScene'), 0);
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // PASS 4a & 4b: Separable Gaussian Blur (Horizontal -> B, Vertical -> A)
+    gl.useProgram(blurProg);
+    gl.uniform1i(gl.getUniformLocation(blurProg, 'uTex'), 0);
+    const dirLoc = gl.getUniformLocation(blurProg, 'uDir');
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboB);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexA);
+    gl.uniform2f(dirLoc, 1.4 / bloomW, 0.0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, bloomFboA);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexB);
+    gl.uniform2f(dirLoc, 0.0, 1.4 / bloomH);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    // PASS 5: ACES Filmic Composite + Golden-Hour God-Rays + Bullet-Time Lens Grade
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.useProgram(compProg);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sceneTex);
+    gl.uniform1i(gl.getUniformLocation(compProg, 'uScene'), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, bloomTexA);
+    gl.uniform1i(gl.getUniformLocation(compProg, 'uBloom'), 1);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uBulletTime'), bulletTimeSmooth);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uShock'), shockAmt);
+    gl.uniform2fv(gl.getUniformLocation(compProg, 'uSunScreen'), sunScreen);
+    gl.uniform1f(gl.getUniformLocation(compProg, 'uSunVis'), sunVis);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function resetAll() {
+    graph.reset();
+    needGpuReset = true;
+    chargeAmount = 0;
+    chargingShear = false;
+    bulletTimeTarget = 0;
+    bulletTimeSmooth = 0;
+    shockAmt = 0;
+    startleAmt = 0;
+    pendingSplashes.length = 0;
+    splashes.fill(0);
+    dustLife.fill(0);
+    dustMetaData.fill(0);
+    const freshBells = createBells();
+    for (let i = 0; i < bells.length; i++) Object.assign(bells[i], freshBells[i]);
+  }
+
+  let lastTs = performance.now();
+  let adaptCooldown = 0;
+
+  function loop(ts) {
+    requestAnimationFrame(loop);
+    if (paused) {
+      lastTs = ts;
+      return;
+    }
+    const dtMs = Math.min(100, Math.max(1, ts - lastTs));
+    lastTs = ts;
+    smoothFrameMs = smoothFrameMs * 0.92 + dtMs * 0.08;
+    adaptCooldown -= dtMs;
+    if (adaptCooldown <= 0) {
+      if (smoothFrameMs > 36 && resScale > 0.55) {
+        resScale = Math.max(0.5, +(resScale - 0.1).toFixed(2));
+        adaptCooldown = 900;
+      } else if (smoothFrameMs < 18 && resScale < Math.min(window.devicePixelRatio || 1, 1.4)) {
+        resScale = Math.min(1.5, +(resScale + 0.05).toFixed(2));
+        adaptCooldown = 1400;
+      }
+    }
+
+    stepSimulation(dtMs * 0.001);
+    renderFrame();
+  }
+  requestAnimationFrame(loop);
+
+  // Hidden verification & deterministic video-stepping hook (invisible in UI)
+  window.__babel = {
+    setCamera(pos, target) {
+      camOverride = { pos: [...pos], target: [...target] };
+    },
+    clearCamera() {
+      camOverride = null;
+    },
+    setShearCharge(tier, sector, amount) {
+      chargeTier = tier;
+      chargeSector = sector;
+      chargeAmount = amount;
+      const hNorm = tier / (TIERS - 1);
+      const rad = 32.0 * Math.pow(1.0 - hNorm * 0.72, 1.15) + 12.0;
+      const ang = (sector / SECTORS) * Math.PI * 2 + tier * 0.24 * 0.22;
+      graph.shearPos = [Math.cos(ang) * rad, tier * TIER_H + 5, Math.sin(ang) * rad];
+      for (let s = 0; s < SECTORS; s++) {
+        const d = Math.min(Math.abs(s - sector), SECTORS - Math.abs(s - sector));
+        graph.nodes[tier * SECTORS + s].status = Math.max(0, amount * Math.max(0.15, 1.0 - d * 0.25));
+      }
+      graph.syncTexture();
+    },
+    shearTier(tier, sector) {
+      const hNorm = tier / (TIERS - 1);
+      const rad = 32.0 * Math.pow(1.0 - hNorm * 0.72, 1.15) + 12.0;
+      const ang = (sector / SECTORS) * Math.PI * 2 + tier * 0.24 * 0.22;
+      graph.triggerShear(tier, sector, [Math.cos(ang) * rad, tier * TIER_H + 5, Math.sin(ang) * rad]);
+      shockAmt = 0.9;
+    },
+    setBulletTime(active, instant) {
+      bulletTimeTarget = active ? 1.0 : 0.0;
+      if (instant) {
+        bulletTimeSmooth = bulletTimeTarget;
+        timeScale = active ? 0.02 : 1.0;
+      }
+    },
+    pauseLoop(p) {
+      paused = !!p;
+    },
+    stepSim(dt) {
+      stepSimulation(dt || 1 / 30);
+    },
+    render() {
+      renderFrame();
+    },
+    stepFrame(dt) {
+      stepSimulation(dt || 1 / 30);
+      renderFrame();
+    },
+    reset() {
+      resetAll();
+      stepSimulation(0.016);
+      renderFrame();
+    },
+    getStats() {
+      let activeSp = 0;
+      for (let i = 0; i < MAX_SPLASH; i++) if (splashes[i * 4 + 3] > 0.01) activeSp++;
+      let detachedBells = 0;
+      for (let i = 0; i < bells.length; i++) if (bells[i].detached) detachedBells++;
+      return {
+        compileMs,
+        blockCount: BLOCK_COUNT,
+        bellCount: bells.length,
+        detachedBells,
+        birdCount: BIRD_COUNT,
+        dustBudget: MAX_DUST,
+        resScale,
+        width: canvas.width,
+        height: canvas.height,
+        collapsing: graph.collapsing,
+        totalShearedNodes: graph.totalShearedNodes,
+        totalNodes: graph.nodes.length,
+        activeSplashes: activeSp,
+        timeScale: +timeScale.toFixed(4),
+        bulletTime: +bulletTimeSmooth.toFixed(3),
+        hdrFormat: hdrFormatName,
+        passCount: 5,
+        smoothFrameMs: +smoothFrameMs.toFixed(1)
+      };
+    },
+    getBellPos(i) {
+      const b = bells[i % bells.length];
+      return b ? [...b.pos] : [0, 80, 0];
+    }
+  };
+})();
+
+</script>
+</body>
+</html>
